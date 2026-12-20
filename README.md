@@ -12,7 +12,6 @@
 
 <p align="center">
   <a href="https://github.com/coordinatordb/coordinatordb-js/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/coordinatordb/coordinatordb-js/ci.yml?style=flat-square&label=build" alt="Build Status"></a>
-  <a href="https://www.npmjs.com/package/@coordinatordb/client"><img src="https://img.shields.io/npm/v/%40coordinatordb%2Fclient?style=flat-square" alt="npm"></a>
   <a href="https://coordinatordb.com/docs/clients/javascript"><img src="https://img.shields.io/badge/docs-coordinatordb.com-0A66C2?style=flat-square" alt="Documentation"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
 </p>
@@ -36,7 +35,7 @@ The JavaScript and TypeScript client (`@coordinatordb/client`) for CoordinatorDB
 Requires Node.js 18+ or any runtime with Fetch and Web Streams:
 
 ```bash
-npm install @coordinatordb/client
+npm install github:coordinatordb/coordinatordb-js
 ```
 
 > **Note:** Public `.d.ts` declarations expose `[Symbol.asyncDispose]()` for `await using`. On TypeScript 5.2+ with `skipLibCheck: false`, include `"ESNext.Disposable"` (or `"ESNext"`) in `tsconfig.json` `lib`.

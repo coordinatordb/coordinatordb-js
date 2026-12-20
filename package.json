@@ -84,6 +84,7 @@
     "test": "npm run build && npm run build:test && node --test dist/test/test/*.test.js",
     "test:unit": "npm run build && npm run build:test && node --test dist/test/test/conformance.test.js dist/test/test/sql.test.js dist/test/test/tsv-types.test.js dist/test/test/client.test.js",
     "test:live": "npm run build && npm run build:test && node --test dist/test/test/integration.test.js",
+    "prepare": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run build"
   },
   "devDependencies": {
