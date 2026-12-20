@@ -3,12 +3,14 @@ import { normalizeOptions, type ClientOptions, type EndpointConfig, type Normali
 import {
   HEADER_IN_TRANSACTION,
   MAX_ERROR_BODY_BYTES,
+  MAX_PING_BODY_BYTES,
   SessionPinStore,
   buildBasicAuthHeader,
   buildCloseSessionURL,
   buildQueryURL,
   createRequestAbort,
   mergeHeadersCaseInsensitive,
+  nowMs,
   parseInTransactionHeader,
   shouldFailoverRead,
   shouldFailoverWrite,
@@ -16,6 +18,7 @@ import {
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type PingResult,
   type Transport,
 } from "./transport.js";
 
@@ -50,16 +53,16 @@ export class FetchTransport implements Transport {
     return this.activeIdx % this.cfg.endpoints.length;
   }
 
-  async ping(signal?: AbortSignal): Promise<void> {
+  async ping(signal?: AbortSignal): Promise<PingResult> {
     const start = this.currentIndex();
     const count = this.cfg.endpoints.length;
     let lastErr: unknown;
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        await this.pingEndpoint(this.cfg.endpoints[idx], signal);
+        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal);
         this.activeIdx = idx;
-        return;
+        return result;
       } catch (err) {
         lastErr = err;
         if (offset + 1 >= count || !shouldFailoverRead(err, signal)) {
@@ -70,12 +73,13 @@ export class FetchTransport implements Transport {
     throw lastErr;
   }
 
-  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<void> {
+  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<PingResult> {
     // CoordinatorDB emits CORS headers only on "/" (not "/ping"), so browser
     // runtimes use "/" while non-browser runtimes without auth use "/ping".
     const endpoint = this.authHeader || isBrowserRuntime() ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
     const timeoutMs = this.cfg.queryTimeoutMs || this.cfg.connectTimeoutMs;
     const { signal, cleanup } = createRequestAbort(timeoutMs, callerSignal);
+    const startedAt = nowMs();
     try {
       const resp = await this.fetchFn(endpoint, {
         method: "GET",
@@ -90,7 +94,14 @@ export class FetchTransport implements Transport {
         const body = await readLimitedText(resp);
         throw parseServerError(resp.status, body);
       }
-      await resp.body?.cancel().catch(() => {});
+      const raw = await readLimitedText(resp, MAX_PING_BODY_BYTES);
+      const message = raw.trim() || "Ok.";
+      return {
+        ok: true,
+        message,
+        latencyMs: Math.max(0, nowMs() - startedAt),
+        endpoint: ep.baseURL,
+      };
     } finally {
       cleanup();
     }
@@ -341,8 +352,15 @@ export class FetchTransport implements Transport {
 }
 
 function isBrowserRuntime(): boolean {
-  return typeof (globalThis as { window?: unknown }).window !== "undefined" &&
-    typeof (globalThis as { document?: unknown }).document !== "undefined";
+  const g = globalThis as {
+    window?: unknown;
+    document?: unknown;
+    WorkerGlobalScope?: unknown;
+  };
+  return (
+    (typeof g.window !== "undefined" && typeof g.document !== "undefined") ||
+    typeof g.WorkerGlobalScope !== "undefined"
+  );
 }
 
 function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: string): boolean {
@@ -381,25 +399,33 @@ function toFetchBody(input: InsertBodyInput): BodyInit {
   });
 }
 
-async function readLimitedText(resp: Response): Promise<string> {
+async function readLimitedText(resp: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<string> {
   if (!resp.body) return "";
   const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let done = false;
   try {
-    while (total < MAX_ERROR_BODY_BYTES) {
+    while (total < maxBytes) {
       const next = await reader.read();
-      if (next.done) break;
+      if (next.done) {
+        done = true;
+        break;
+      }
       if (next.value) {
-        const take = Math.min(next.value.length, MAX_ERROR_BODY_BYTES - total);
+        const take = Math.min(next.value.length, maxBytes - total);
         chunks.push(next.value.subarray(0, take));
         total += take;
       }
     }
   } catch {
-    // Ignore read failure on error body.
+    // Ignore read failure on body.
   } finally {
-    await reader.cancel().catch(() => {});
+    if (!done) {
+      await reader.cancel().catch(() => {});
+    } else {
+      reader.releaseLock();
+    }
   }
   const merged = new Uint8Array(total);
   let off = 0;

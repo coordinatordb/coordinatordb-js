@@ -5,6 +5,7 @@ import {
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertRequest,
+  type PingResult,
   type Transport,
 } from "./transport.js";
 
@@ -29,15 +30,14 @@ class RetryTransport implements Transport {
     private readonly maxBackoffMs: number
   ) {}
 
-  async ping(signal?: AbortSignal): Promise<void> {
+  async ping(signal?: AbortSignal): Promise<PingResult> {
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (attempt > 0) {
         await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, signal);
       }
       try {
-        await this.inner.ping(signal);
-        return;
+        return await this.inner.ping(signal);
       } catch (err) {
         lastErr = err;
         if (!isRetryableTransportError(err, signal) || attempt === this.maxRetries) {

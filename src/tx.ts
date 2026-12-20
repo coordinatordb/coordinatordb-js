@@ -260,6 +260,7 @@ export async function startTxOnSession(
   const beginSQL = readOnly ? "BEGIN READ ONLY" : "BEGIN";
   try {
     await session.exec(beginSQL, {
+      database: opts.database,
       readOnly: false,
       timeoutMs: opts.timeoutMs ?? 0,
       headers: opts.headers,

@@ -502,9 +502,40 @@ export function parseDSN(dsn: string): ClientOptions {
   const tlsOpts: TLSOptions = { enabled: useHTTPS };
   let tlsTouched = useHTTPS;
   let sslExplicit: boolean | undefined;
+  const dsnHeaders: Record<string, string> = {};
+  const dsnHeaderLowerKeys = new Map<string, string>();
+  let hasHeaders = false;
 
-  for (const [rawKey, val] of u.searchParams.entries()) {
-    switch (rawKey.toLowerCase()) {
+  // Apply aliases before canonical snake_case keys so canonical parameters
+  // deterministically take precedence regardless of query string order.
+  const entries = Array.from(u.searchParams.entries());
+  const orderedEntries = [
+    ...entries.filter(([k]) => !CANONICAL_DSN_KEYS.has(k.toLowerCase())),
+    ...entries.filter(([k]) => CANONICAL_DSN_KEYS.has(k.toLowerCase())),
+  ];
+
+  for (const [rawKey, val] of orderedEntries) {
+    const lowerKey = rawKey.toLowerCase();
+    if (lowerKey.startsWith("header.")) {
+      const headerName = rawKey.slice("header.".length).trim();
+      if (!headerName) {
+        throw createInvalidConfigError(`empty header name in DSN parameter ${JSON.stringify(rawKey)}`);
+      }
+      if (!HTTP_HEADER_NAME_RE.test(headerName) || /[\r\n]/.test(val)) {
+        throw createInvalidConfigError(`invalid HTTP header ${JSON.stringify(rawKey)} in DSN`);
+      }
+      const lowerHeader = headerName.toLowerCase();
+      const prev = dsnHeaderLowerKeys.get(lowerHeader);
+      if (prev !== undefined && prev !== headerName) {
+        delete dsnHeaders[prev];
+      }
+      dsnHeaderLowerKeys.set(lowerHeader, headerName);
+      dsnHeaders[headerName] = val;
+      hasHeaders = true;
+      continue;
+    }
+
+    switch (lowerKey) {
       case "user":
       case "username":
         username = val;
@@ -604,6 +635,9 @@ export function parseDSN(dsn: string): ClientOptions {
   }
   if (tlsTouched) {
     opts.tls = tlsOpts;
+  }
+  if (hasHeaders) {
+    opts.headers = dsnHeaders;
   }
 
   const effectiveHTTPS = Boolean(tlsOpts.enabled);
@@ -758,6 +792,25 @@ function parseSessionTimeoutSecOption(key: string, val: string): number {
   }
   return Math.floor(ms / 1000);
 }
+
+const CANONICAL_DSN_KEYS = new Set([
+  "user",
+  "password",
+  "database",
+  "ssl",
+  "ssl_ca",
+  "ssl_cert",
+  "ssl_key",
+  "ssl_verify",
+  "connect_timeout",
+  "query_timeout",
+  "session_timeout",
+  "read_only",
+  "path_prefix",
+  "client_name",
+]);
+
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 const DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)(ms|s|m|h)/gi;
 

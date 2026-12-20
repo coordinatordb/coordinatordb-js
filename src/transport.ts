@@ -2,7 +2,23 @@ import { CoordinatorError, ErrorCode } from "./errors.js";
 import type { EndpointConfig, NormalizedConfig } from "./options.js";
 
 export const MAX_ERROR_BODY_BYTES = 64 * 1024;
+export const MAX_PING_BODY_BYTES = 4096;
 export const HEADER_IN_TRANSACTION = "x-coordinatordb-in-transaction";
+
+/** Health-check response returned by Client.ping() and Transport.ping(). */
+export interface PingResult {
+  readonly ok: boolean;
+  readonly message: string;
+  readonly latencyMs: number;
+  readonly endpoint: string;
+}
+
+/** Monotonic millisecond clock using performance.now() with Date.now() fallback. */
+export function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
 
 /** Stateful HTTP session binding attached to a Transport request. */
 export interface SessionRequestOptions {
@@ -55,7 +71,7 @@ export interface InsertRequest {
 
 /** Pluggable wire transport interface used by Client, Session, Tx, and Batch. */
 export interface Transport {
-  ping(signal?: AbortSignal): Promise<void>;
+  ping(signal?: AbortSignal): Promise<PingResult>;
   execute(req: ExecuteRequest): Promise<ExecuteResponse>;
   insert(req: InsertRequest): Promise<void>;
   closeSession(

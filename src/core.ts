@@ -82,6 +82,7 @@ export {
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type PingResult,
   type SessionRequestOptions,
   type Transport,
 } from "./transport.js";

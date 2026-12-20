@@ -62,7 +62,8 @@ const client = open({
 });
 
 try {
-  await client.ping();
+  const ping = await client.ping();
+  console.log(`Connected to ${ping.endpoint} (${ping.message}, ${ping.latencyMs.toFixed(1)}ms)`);
 
   await client.exec(`
     CREATE TABLE IF NOT EXISTS events (
@@ -210,9 +211,9 @@ coordinatordb+https://...
 | `auth.username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
 | `auth.password` | `password` | *(empty)* | HTTP Basic Auth password. |
 | `tls.enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
-| `tls.caPath` / `tls.caPem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle (Node.js). |
-| `tls.certPath` / `tls.keyPath` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS (Node.js). |
-| `tls.rejectUnauthorized` | `ssl_verify=false` | `true` | Disable TLS certificate verification when `false` (Node.js, development only). |
+| `tls.caFile` / `tls.caPem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle (Node.js). |
+| `tls.clientCertFile` / `tls.clientKeyFile` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS (Node.js). |
+| `tls.insecureSkipVerify` | `ssl_verify=false` | `false` | Disable TLS certificate verification when `true` (Node.js, development only). |
 | `connectTimeoutMs` | `connect_timeout` | `10000` (`10s`) | TCP dial and TLS handshake timeout (ms or duration such as `1.5s`). |
 | `queryTimeoutMs` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (ms or duration such as `1m30s`). |
 | `sessionTimeoutSec` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |

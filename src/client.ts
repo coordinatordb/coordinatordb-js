@@ -24,7 +24,13 @@ import {
   prepareForFormat,
   stripTrailingSemicolons,
 } from "./sql.js";
-import type { ExecuteRequest, InsertBodyInput, InsertRequest, Transport } from "./transport.js";
+import type {
+  ExecuteRequest,
+  InsertBodyInput,
+  InsertRequest,
+  PingResult,
+  Transport,
+} from "./transport.js";
 import { runTxWithRetries, startTxOnSession, type Tx } from "./tx.js";
 
 export type TransportFactory = (cfg: NormalizedConfig) => Transport;
@@ -67,9 +73,9 @@ export class Client {
   }
 
   /** Verifies server reachability and (when credentials are configured) authentication. */
-  async ping(signal?: AbortSignal): Promise<void> {
+  async ping(signal?: AbortSignal): Promise<PingResult> {
     this.assertOpen();
-    await this.transport.ping(signal);
+    return this.transport.ping(signal);
   }
 
   /** Returns the running CoordinatorDB server version string (via SELECT version()). */

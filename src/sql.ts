@@ -22,6 +22,12 @@ const MIN_INT128 = -(1n << 127n);
 const MAX_INT128 = (1n << 127n) - 1n;
 const MAX_UINT128 = (1n << 128n) - 1n;
 
+// CoordinatorDB Date (UInt16 days) spans [1970-01-01, 2149-06-06]; Date32 covers wider dates.
+const DATE_MIN_EPOCH_MS = 0;
+const DATE_MAX_EPOCH_MS = 65_535 * 86_400_000;
+// CoordinatorDB DateTime (UInt32 seconds) spans [1970-01-01 00:00:00, 2106-02-07 06:28:15] UTC.
+const DATETIME_MAX_EPOCH_MS = 4_294_967_295 * 1000;
+
 const TEXT_DECODER = new TextDecoder("utf-8");
 
 /** Extracts the first SQL keyword outside leading whitespace and comments, upper-cased. */
@@ -282,7 +288,7 @@ export function formatSQLLiteral(v: unknown): string {
   if (v === null || v === undefined) return "NULL";
   if (v instanceof Decimal) return formatDecimalLiteral(v.raw);
   if (v instanceof UUID) return `to_uuid('${v.value}')`;
-  if (v instanceof CoordinatorDate) return `to_date('${v.toString()}')`;
+  if (v instanceof CoordinatorDate) return formatDateLiteral(v);
   if (v instanceof Date) return formatDateTimeLiteral(v);
   if (v instanceof Uint8Array) return `hex_decode('${bytesToHex(v)}')`;
   if (typeof v === "boolean") return v ? "true" : "false";
@@ -396,7 +402,7 @@ function formatDecimalLiteral(s: string): string {
       if (afterDot) scale++;
     }
   }
-  if (digits <= 15) return s;
+  if (scale === 0 && digits <= 15) return s;
   const prec = Math.max(digits, scale + 1);
   return `CAST('${s}' AS Decimal(${prec}, ${scale}))`;
 }
@@ -434,11 +440,22 @@ export function formatDateTimePlain(d: Date): string {
   return `${base}.${String(ms).padStart(3, "0")}000`;
 }
 
+function formatDateLiteral(d: CoordinatorDate): string {
+  const ms = d.toDate().getTime();
+  if (ms >= DATE_MIN_EPOCH_MS && ms <= DATE_MAX_EPOCH_MS) {
+    return `to_date('${d.toString()}')`;
+  }
+  return `to_date32('${d.toString()}')`;
+}
+
 function formatDateTimeLiteral(d: Date): string {
-  const ms = d.getUTCMilliseconds();
   const plain = formatDateTimePlain(d);
-  if (ms === 0) {
-    return `CAST('${plain}' AS DateTime('UTC'))`;
+  const ms = d.getTime();
+  if (d.getUTCMilliseconds() === 0) {
+    if (ms >= 0 && ms <= DATETIME_MAX_EPOCH_MS) {
+      return `CAST('${plain}' AS DateTime('UTC'))`;
+    }
+    return `CAST('${plain}' AS DateTime64(0, 'UTC'))`;
   }
   return `CAST('${plain}' AS DateTime64(6, 'UTC'))`;
 }

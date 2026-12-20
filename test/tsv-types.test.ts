@@ -123,6 +123,14 @@ describe("TSV Parser and Custom Types", () => {
     assert.equal(dt.toString(), "2026-12-20");
     assert.equal(dt.toDate().toISOString(), "2026-12-20T00:00:00.000Z");
 
+    const pre1970Date = CoordinatorDate.parse("1950-05-15");
+    assert.equal(pre1970Date.toString(), "1950-05-15");
+    assert.equal(pre1970Date.toDate().toISOString(), "1950-05-15T00:00:00.000Z");
+
+    const earlyYearDate = new CoordinatorDate(50, 3, 15);
+    assert.equal(earlyYearDate.toString(), "0050-03-15");
+    assert.equal(earlyYearDate.toDate().getUTCFullYear(), 50);
+
     const u = UUID.parse("550E8400E29B41D4A716446655440000");
     assert.equal(u.toString(), "550e8400-e29b-41d4-a716-446655440000");
 

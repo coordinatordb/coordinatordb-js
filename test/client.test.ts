@@ -15,10 +15,14 @@ import {
   createNodeTransport,
   isClientError,
   isErrorCode,
+  normalizeOptions,
   open,
+  parseDSN,
+  type PingResult,
   type Transport,
 } from "../src/index.js";
 import * as web from "../src/web.js";
+import type { PingResult as WebPingResult } from "../src/web.js";
 
 function startMockServer(
   handler: http.RequestListener
@@ -121,7 +125,13 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           headers: { "X-Proxy-Token": "tok-123" },
         });
         try {
-          await client.ping();
+          const pingRes: PingResult = await client.ping();
+          const webPingRes: WebPingResult = pingRes;
+          assert.equal(webPingRes.ok, true);
+          assert.equal(webPingRes.message, "Ok.");
+          assert.equal(typeof webPingRes.latencyMs, "number");
+          assert.ok(Number.isFinite(webPingRes.latencyMs) && webPingRes.latencyMs >= 0);
+          assert.equal(webPingRes.endpoint, srv.url);
           assert.ok(lastAuth.startsWith("Basic "));
           assert.equal(lastUA, "test-js/1.0");
           assert.equal(lastProxyHdr, "tok-123");
@@ -394,27 +404,128 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      const client = open({
-        addrs: [`http://127.0.0.1:${deadPort}`, node0.url, node1.url],
-      });
-      try {
-        await client.ping();
-        assert.equal(node0Hits, 1);
-        assert.equal(node1Hits, 1);
-
-        assert.equal(await client.queryScalar<number>("SELECT 1", { readOnly: true }), 1);
-        assert.equal(node0Hits, 1); // sticky on node1
-
-        await client.tx(async (tx) => {
-          await tx.exec("INSERT INTO events VALUES (1)");
+      for (const openFn of [open, web.open]) {
+        node0Hits = 0;
+        node1Hits = 0;
+        node1Closed = false;
+        const client = openFn({
+          addrs: [`http://127.0.0.1:${deadPort}`, node0.url, node1.url],
         });
-        assert.equal(node1Closed, true);
-      } finally {
-        await client.close();
+        try {
+          const pingRes = await client.ping();
+          assert.equal(pingRes.ok, true);
+          assert.equal(pingRes.message, "Ok.");
+          assert.equal(typeof pingRes.latencyMs, "number");
+          assert.ok(Number.isFinite(pingRes.latencyMs) && pingRes.latencyMs >= 0);
+          assert.equal(pingRes.endpoint, node1.url);
+          assert.equal(node0Hits, 1);
+          assert.equal(node1Hits, 1);
+
+          assert.equal(await client.queryScalar<number>("SELECT 1", { readOnly: true }), 1);
+          assert.equal(node0Hits, 1); // sticky on node1
+
+          await client.tx(async (tx) => {
+            await tx.exec("INSERT INTO events VALUES (1)");
+          });
+          assert.equal(node1Closed, true);
+        } finally {
+          await client.close();
+        }
       }
     } finally {
       await node0.close();
       await node1.close();
+    }
+  });
+
+  it("handles PingResult body trimming, empty default, 4096-byte cap, pathPrefix, and retries on Node + Web Fetch", async () => {
+    let mode: "empty" | "whitespace" | "custom" | "large" | "retry" = "empty";
+    let retryAttempts = 0;
+    const srv = await startMockServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (mode === "retry") {
+        retryAttempts++;
+        if (retryAttempts < 2) {
+          res.statusCode = 503;
+          res.end("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy");
+          return;
+        }
+        res.end("Ok.\n");
+        return;
+      }
+      if (u.pathname === "/prefix/ping" || u.pathname === "/prefix/") {
+        res.end("  Healthy  \n");
+        return;
+      }
+      if (mode === "empty") {
+        res.end("");
+      } else if (mode === "whitespace") {
+        res.end("   \r\n\t  ");
+      } else if (mode === "custom") {
+        res.end("  Ready. \n");
+      } else {
+        res.end("A".repeat(8192));
+      }
+    });
+
+    try {
+      for (const openFn of [open, web.open]) {
+        const client = openFn({ addr: srv.url });
+        try {
+          mode = "empty";
+          const emptyRes = await client.ping();
+          assert.equal(emptyRes.ok, true);
+          assert.equal(emptyRes.message, "Ok.");
+          assert.equal(typeof emptyRes.latencyMs, "number");
+          assert.ok(emptyRes.latencyMs >= 0);
+          assert.equal(emptyRes.endpoint, srv.url);
+
+          mode = "whitespace";
+          const wsRes = await client.ping();
+          assert.equal(wsRes.message, "Ok.");
+
+          mode = "custom";
+          const customRes = await client.ping();
+          assert.equal(customRes.message, "Ready.");
+
+          mode = "large";
+          const largeRes = await client.ping();
+          assert.equal(largeRes.message.length, 4096);
+          assert.equal(largeRes.message, "A".repeat(4096));
+        } finally {
+          await client.close();
+        }
+
+        const prefixed = openFn({ addr: srv.url, pathPrefix: "/prefix" });
+        try {
+          mode = "custom";
+          const prefRes = await prefixed.ping();
+          assert.equal(prefRes.ok, true);
+          assert.equal(prefRes.message, "Healthy");
+          assert.equal(prefRes.endpoint, `${srv.url}/prefix`);
+        } finally {
+          await prefixed.close();
+        }
+
+        const retrying = openFn({
+          addr: srv.url,
+          retry: { maxRetries: 2, initialBackoffMs: 5, maxBackoffMs: 10 },
+        });
+        try {
+          mode = "retry";
+          retryAttempts = 0;
+          const retryRes = await retrying.ping();
+          assert.equal(retryAttempts, 2);
+          assert.equal(retryRes.ok, true);
+          assert.equal(retryRes.message, "Ok.");
+          assert.equal(retryRes.endpoint, srv.url);
+          assert.ok(retryRes.latencyMs >= 0);
+        } finally {
+          await retrying.close();
+        }
+      }
+    } finally {
+      await srv.close();
     }
   });
 
@@ -443,7 +554,11 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
         close: () => base.close(),
       };
       const client = open({ addr: srv.url, transport: counting });
-      await client.ping();
+      const res1 = await client.ping();
+      assert.equal(res1.ok, true);
+      assert.equal(res1.message, "Ok.");
+      assert.equal(res1.endpoint, srv.url);
+      assert.ok(res1.latencyMs >= 0);
       await client.close();
       assert.equal(calls, 1);
 
@@ -455,7 +570,10 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           return inner;
         },
       });
-      await client2.ping();
+      const res2 = await client2.ping();
+      assert.equal(res2.ok, true);
+      assert.equal(res2.message, "Ok.");
+      assert.equal(res2.endpoint, srv.url);
       await client2.close();
       assert.equal(wrapCount, 1);
     } finally {
@@ -515,7 +633,12 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           },
         });
         try {
-          await client.ping();
+          const pingRes = await client.ping();
+          assert.equal(pingRes.ok, true);
+          assert.equal(pingRes.message, "Ok.");
+          assert.equal(typeof pingRes.latencyMs, "number");
+          assert.ok(pingRes.latencyMs >= 0);
+          assert.equal(pingRes.endpoint, `https://127.0.0.1:${port}`);
         } finally {
           await client.close();
         }
@@ -527,6 +650,70 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses DSN edge cases (multi-host, IPv6, path_prefix, header.*, canonical precedence, invalid params)", () => {
+    const withHeaders = parseDSN(
+      "coordinatordb://[::1]:24702,[::1]:24703/analytics?path_prefix=/proxy/cdb/&header.X-Api-Key=secret&header.x-trace=t1&header.X-Trace=t2&read_only=true&readOnly=false"
+    );
+    const cfg = normalizeOptions(withHeaders);
+    assert.deepEqual(
+      cfg.endpoints.map((e) => e.baseURL),
+      ["http://[::1]:24702/proxy/cdb", "http://[::1]:24703/proxy/cdb"]
+    );
+    assert.equal(cfg.database, "analytics");
+    assert.equal(cfg.readOnly, true);
+    assert.deepEqual(cfg.headers, { "X-Api-Key": "secret", "X-Trace": "t2" });
+
+    // Bare IPv6 without scheme and IPv6 without port
+    const bareV6 = normalizeOptions(parseDSN("[::1]:24702/default"));
+    assert.equal(bareV6.endpoints[0].baseURL, "http://[::1]:24702");
+    const defaultPortV6 = normalizeOptions(parseDSN("coordinatordb://[::1]/default"));
+    assert.equal(defaultPortV6.endpoints[0].baseURL, "http://[::1]:24702");
+
+    // Invalid header.* and invalid params must be rejected
+    assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.=val"));
+    assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.Bad%20Name=val"));
+    assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.X-Bad=a%0Db"));
+    assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?bad_param=1"));
+  });
+
+  it("ships zero node:* imports in web and fetch transport bundles (ESM + CJS)", () => {
+    for (const rel of [
+      "dist/esm/web.js",
+      "dist/esm/transport-fetch.js",
+      "dist/cjs/web.js",
+      "dist/cjs/transport-fetch.js",
+    ]) {
+      const full = path.resolve(process.cwd(), rel);
+      const src = fs.readFileSync(full, "utf8");
+      assert.equal(src.includes("node:"), false, `${rel} must not contain any node:* imports`);
+    }
+  });
+
+  it("propagates abrupt mid-stream HTTP 200 disconnects on both Node and Web Fetch", async () => {
+    const srv = await startMockServer((_req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "text/tab-separated-values; charset=UTF-8; header=present",
+        "Transfer-Encoding": "chunked",
+      });
+      res.write("n\nUInt64\n1\n2\n");
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+
+    try {
+      for (const openFn of [open, web.open]) {
+        const client = openFn({ addr: srv.url });
+        try {
+          await assert.rejects(() => client.queryAll("SELECT 1"));
+          await assert.rejects(() => client.exec("SELECT 1"));
+        } finally {
+          await client.close();
+        }
+      }
+    } finally {
+      await srv.close();
     }
   });
 });

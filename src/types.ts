@@ -98,7 +98,8 @@ export class CoordinatorDate {
     if (month < 1 || month > 12 || day < 1 || day > 31) {
       throw new Error(`coordinatordb: invalid Date (${year}, ${month}, ${day})`);
     }
-    const check = new Date(Date.UTC(year, month - 1, day));
+    const check = new Date(0);
+    check.setUTCFullYear(year, month - 1, day);
     if (
       check.getUTCFullYear() !== year ||
       check.getUTCMonth() + 1 !== month ||
@@ -134,7 +135,9 @@ export class CoordinatorDate {
 
   /** Converts to a UTC midnight JS Date. */
   toDate(): Date {
-    return new Date(Date.UTC(this.year, this.month - 1, this.day));
+    const d = new Date(0);
+    d.setUTCFullYear(this.year, this.month - 1, this.day);
+    return d;
   }
 
   toString(): string {

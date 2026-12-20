@@ -12,12 +12,14 @@ import {
 import {
   HEADER_IN_TRANSACTION,
   MAX_ERROR_BODY_BYTES,
+  MAX_PING_BODY_BYTES,
   SessionPinStore,
   buildBasicAuthHeader,
   buildCloseSessionURL,
   buildQueryURL,
   createRequestAbort,
   mergeHeadersCaseInsensitive,
+  nowMs,
   parseInTransactionHeader,
   shouldFailoverRead,
   shouldFailoverWrite,
@@ -25,6 +27,7 @@ import {
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type PingResult,
   type Transport,
 } from "./transport.js";
 
@@ -67,16 +70,16 @@ export class NodeHttpTransport implements Transport {
     return this.activeIdx % this.cfg.endpoints.length;
   }
 
-  async ping(signal?: AbortSignal): Promise<void> {
+  async ping(signal?: AbortSignal): Promise<PingResult> {
     const start = this.currentIndex();
     const count = this.cfg.endpoints.length;
     let lastErr: unknown;
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        await this.pingEndpoint(this.cfg.endpoints[idx], signal);
+        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal);
         this.activeIdx = idx;
-        return;
+        return result;
       } catch (err) {
         lastErr = err;
         if (offset + 1 >= count || !shouldFailoverRead(err, signal)) {
@@ -87,9 +90,10 @@ export class NodeHttpTransport implements Transport {
     throw lastErr;
   }
 
-  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<void> {
+  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<PingResult> {
     const urlStr = this.authHeader ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
     const timeoutMs = this.cfg.queryTimeoutMs || this.cfg.connectTimeoutMs;
+    const startedAt = nowMs();
     const { res, cleanup } = await this.sendRequest(ep, urlStr, "GET", this.buildHeaders(), undefined, timeoutMs, callerSignal);
     try {
       const status = res.statusCode ?? 0;
@@ -97,7 +101,14 @@ export class NodeHttpTransport implements Transport {
         const body = await readIncomingLimited(res);
         throw parseServerError(status, body);
       }
-      await drainIncoming(res);
+      const raw = await readIncomingLimited(res, MAX_PING_BODY_BYTES);
+      const message = raw.trim() || "Ok.";
+      return {
+        ok: true,
+        message,
+        latencyMs: Math.max(0, nowMs() - startedAt),
+        endpoint: ep.baseURL,
+      };
     } finally {
       cleanup();
     }
@@ -577,6 +588,16 @@ function incomingMessageToWebStream(
           // Already closed/errored.
         }
       });
+      res.once("close", () => {
+        if (!cleaned && !res.complete) {
+          done();
+          try {
+            controller.error(new Error("coordinatordb: response stream closed prematurely"));
+          } catch {
+            // Already closed/errored.
+          }
+        }
+      });
     },
     pull() {
       res.resume();
@@ -588,7 +609,10 @@ function incomingMessageToWebStream(
   });
 }
 
-function readIncomingLimited(res: http.IncomingMessage): Promise<string> {
+function readIncomingLimited(
+  res: http.IncomingMessage,
+  maxBytes = MAX_ERROR_BODY_BYTES
+): Promise<string> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -599,8 +623,8 @@ function readIncomingLimited(res: http.IncomingMessage): Promise<string> {
       resolve(Buffer.concat(chunks, total).toString("utf8"));
     };
     res.on("data", (chunk: Buffer) => {
-      if (total < MAX_ERROR_BODY_BYTES) {
-        const take = Math.min(chunk.length, MAX_ERROR_BODY_BYTES - total);
+      if (total < maxBytes) {
+        const take = Math.min(chunk.length, maxBytes - total);
         chunks.push(chunk.subarray(0, take));
         total += take;
       }
