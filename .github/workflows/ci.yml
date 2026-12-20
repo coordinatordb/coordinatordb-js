@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18', '20', '22', '24']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install devDependencies & verify zero runtime dependencies
+        run: |
+          set -euo pipefail
+          node -e "const p=require('./package.json'); if (p.dependencies && Object.keys(p.dependencies).length) { console.error('Runtime dependencies forbidden'); process.exit(1); }"
+          npm ci
+
+      - name: Typecheck & build ESM/CJS
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run build
+          node -e '
+            const fs = require("node:fs");
+            for (const f of ["spec/error_codes.json", "spec/formats.json", "spec/conformance.json"]) {
+              const d = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (!d.spec_version) throw new Error(f + " missing spec_version");
+            }
+            for (const f of ["dist/esm/web.js", "dist/cjs/web.js", "dist/esm/transport-fetch.js", "dist/cjs/transport-fetch.js"]) {
+              const s = fs.readFileSync(f, "utf8");
+              if (/["\x27]node:/.test(s)) throw new Error(f + " must not import node:* modules");
+            }
+          '
+
+      - name: Install CoordinatorDB binary for live integration tests
+        run: |
+          set -euo pipefail
+          curl -fsSL https://coordinatordb.com/install | bash
+          chmod +x ./coordinator-db
+          ./coordinator-db --version
+
+      - name: Run unit and live integration tests
+        env:
+          COORDINATORDB_BINARY: ${{ github.workspace }}/coordinator-db
+        run: |
+          set -euo pipefail
+          npm test

@@ -1,0 +1,93 @@
+{
+  "name": "@coordinatordb/client",
+  "version": "0.1.0",
+  "description": "Official zero-dependency TypeScript & JavaScript client for CoordinatorDB (Node.js 18+ and Web/Edge/Bun/Deno)",
+  "license": "Elastic-2.0",
+  "author": "CoordinatorDB",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/coordinatordb/coordinatordb-js.git"
+  },
+  "homepage": "https://coordinatordb.com",
+  "keywords": [
+    "coordinatordb",
+    "database",
+    "sql",
+    "analytics",
+    "olap",
+    "columnar",
+    "vector",
+    "bm25",
+    "typescript",
+    "zero-dependency"
+  ],
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "browser": {
+        "types": "./dist/esm/web.d.ts",
+        "import": "./dist/esm/web.js",
+        "require": "./dist/cjs/web.js"
+      },
+      "worker": {
+        "types": "./dist/esm/web.d.ts",
+        "import": "./dist/esm/web.js",
+        "require": "./dist/cjs/web.js"
+      },
+      "edge-light": {
+        "types": "./dist/esm/web.d.ts",
+        "import": "./dist/esm/web.js",
+        "require": "./dist/cjs/web.js"
+      },
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./web": {
+      "import": {
+        "types": "./dist/esm/web.d.ts",
+        "default": "./dist/esm/web.js"
+      },
+      "require": {
+        "types": "./dist/cjs/web.d.ts",
+        "default": "./dist/cjs/web.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/esm",
+    "dist/cjs",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build:esm": "tsc -p tsconfig.esm.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json && node -e \"require('fs').writeFileSync('dist/cjs/package.json','{\\\"type\\\":\\\"commonjs\\\"}\\n')\"",
+    "build:test": "tsc -p tsconfig.test.json",
+    "build": "npm run clean && npm run build:esm && npm run build:cjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && npm run build:test && node --test dist/test/test/*.test.js",
+    "test:unit": "npm run build && npm run build:test && node --test dist/test/test/conformance.test.js dist/test/test/sql.test.js dist/test/test/tsv-types.test.js dist/test/test/client.test.js",
+    "test:live": "npm run build && npm run build:test && node --test dist/test/test/integration.test.js",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

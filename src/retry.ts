@@ -1,0 +1,130 @@
+import { CoordinatorError } from "./errors.js";
+import type { RetryPolicy } from "./options.js";
+import {
+  isAbortError,
+  type ExecuteRequest,
+  type ExecuteResponse,
+  type InsertRequest,
+  type Transport,
+} from "./transport.js";
+
+/** Wraps inner Transport with exponential-backoff + full-jitter retries for safe operations. */
+export function createRetryTransport(inner: Transport, policy: RetryPolicy): Transport {
+  if (!policy || policy.maxRetries <= 0) {
+    return inner;
+  }
+  const initialMs = policy.initialBackoffMs && policy.initialBackoffMs > 0 ? policy.initialBackoffMs : 100;
+  const maxMs = Math.max(
+    initialMs,
+    policy.maxBackoffMs && policy.maxBackoffMs > 0 ? policy.maxBackoffMs : 5000
+  );
+  return new RetryTransport(inner, policy.maxRetries, initialMs, maxMs);
+}
+
+class RetryTransport implements Transport {
+  constructor(
+    private readonly inner: Transport,
+    private readonly maxRetries: number,
+    private readonly initialBackoffMs: number,
+    private readonly maxBackoffMs: number
+  ) {}
+
+  async ping(signal?: AbortSignal): Promise<void> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (attempt > 0) {
+        await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, signal);
+      }
+      try {
+        await this.inner.ping(signal);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!isRetryableTransportError(err, signal) || attempt === this.maxRetries) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  async execute(req: ExecuteRequest): Promise<ExecuteResponse> {
+    // Only retry stateless ReadOnly GET queries (never mutating POST or stateful sessions).
+    if (!req.readOnly || req.session) {
+      return this.inner.execute(req);
+    }
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (attempt > 0) {
+        await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, req.signal);
+      }
+      try {
+        return await this.inner.execute(req);
+      } catch (err) {
+        lastErr = err;
+        if (!isRetryableTransportError(err, req.signal) || attempt === this.maxRetries) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  insert(req: InsertRequest): Promise<void> {
+    // Streaming INSERT bodies cannot be rewound safely.
+    return this.inner.insert(req);
+  }
+
+  closeSession(
+    sessionID: string,
+    signal?: AbortSignal,
+    headers?: Readonly<Record<string, string>>
+  ): Promise<void> {
+    return this.inner.closeSession(sessionID, signal, headers);
+  }
+
+  close(): Promise<void> {
+    return this.inner.close();
+  }
+}
+
+export function isRetryableTransportError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || isAbortError(err)) return false;
+  if (err instanceof CoordinatorError) {
+    return err.isRetryable();
+  }
+  return err instanceof Error;
+}
+
+/** Sleeps with exponential backoff and jitter in [delay/2, delay], honoring AbortSignal. */
+export function sleepBackoff(
+  attempt: number,
+  initialMs: number,
+  maxMs: number,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  let delay = initialMs;
+  for (let i = 1; i < attempt && delay < maxMs; i++) {
+    delay = Math.min(maxMs, delay * 2);
+  }
+  const half = delay / 2;
+  const jittered = Math.round(half + Math.random() * half);
+
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, jittered);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}

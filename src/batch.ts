@@ -1,0 +1,305 @@
+import { createClosedError } from "./errors.js";
+import { Format } from "./formats.js";
+import type { BatchOptions } from "./options.js";
+import {
+  extractInsertColumnList,
+  formatHTTPParam,
+  formatSQLLiteral,
+  leadingKeyword,
+  stripTrailingSemicolons,
+  trailingFormatClauseStart,
+} from "./sql.js";
+import type { InsertRequest } from "./transport.js";
+import { escapeTSVBytes } from "./tsv.js";
+
+const UTF8_ENCODER = new TextEncoder();
+
+export interface BatchSubmitter {
+  readonly defaultDatabase: string;
+  submitInsert(req: InsertRequest): Promise<void>;
+}
+
+/**
+ * O(1)-memory streaming batch INSERT builder backed by a Web TransformStream,
+ * avoiding TOO_MANY_PARTS on MergeColumns tables.
+ */
+export class Batch {
+  private readonly submitter: BatchSubmitter;
+  private readonly query: string;
+  private readonly columns: readonly string[];
+  private readonly format: typeof Format.SQLValues | typeof Format.TSV;
+  private readonly batchSize: number;
+  private readonly database: string;
+  private readonly timeoutMs: number;
+  private readonly headers?: Readonly<Record<string, string>>;
+  private readonly signal?: AbortSignal;
+
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private inFlightPromise: Promise<void> | null = null;
+  private pending = 0;
+  private sent = 0;
+  private closed = false;
+  private aborted = false;
+  private firstErr: unknown = null;
+
+  constructor(submitter: BatchSubmitter, insertSQL: string, opts: BatchOptions = {}) {
+    const format = opts.format ?? Format.SQLValues;
+    if (format !== Format.SQLValues && format !== Format.TSV) {
+      throw new Error(
+        `coordinatordb: unsupported batch format ${JSON.stringify(format)} (supported: Format.SQLValues, Format.TSV)`
+      );
+    }
+    const { prefix, columns } = normalizeBatchInsertSQL(insertSQL, format);
+
+    this.submitter = submitter;
+    this.query = prefix;
+    this.columns = columns;
+    this.format = format;
+    this.batchSize = opts.batchSize && opts.batchSize > 0 ? opts.batchSize : 0;
+    this.database = opts.database ?? submitter.defaultDatabase;
+    this.timeoutMs = opts.timeoutMs ?? 0;
+    this.headers = opts.headers;
+    this.signal = opts.signal;
+  }
+
+  /** Total number of rows confirmed inserted by the server. */
+  get rowsSent(): number {
+    return this.sent;
+  }
+
+  /** Appends a single row of positional values to the streaming batch. */
+  async append(...values: unknown[]): Promise<void> {
+    if (this.closed || this.aborted) {
+      throw createClosedError("Batch");
+    }
+    if (this.firstErr !== null) {
+      throw this.firstErr;
+    }
+    if (values.length === 0) {
+      throw new Error("coordinatordb: Batch.append requires at least one value");
+    }
+
+    this.ensureStream();
+    const rowBytes =
+      this.format === Format.TSV ? encodeTSVRow(values) : encodeValuesRow(values);
+
+    try {
+      await this.writer!.write(rowBytes);
+    } catch (writeErr) {
+      throw await this.handleWriteError(writeErr);
+    }
+
+    this.pending++;
+    if (this.batchSize > 0 && this.pending >= this.batchSize) {
+      await this.flushInternal();
+    }
+  }
+
+  /**
+   * Appends an object row, matching explicit column names from
+   * "INSERT INTO tbl (c1, c2)" if present, or Object.values(row) otherwise.
+   */
+  async appendObject(row: Record<string, unknown>): Promise<void> {
+    if (!row || typeof row !== "object") {
+      throw new Error("coordinatordb: Batch.appendObject requires a non-null object");
+    }
+    if (this.columns.length > 0) {
+      const values = this.columns.map((col) => {
+        if (col in row) return row[col];
+        // Case-insensitive fallback
+        const lower = col.toLowerCase();
+        for (const key of Object.keys(row)) {
+          if (key.toLowerCase() === lower) return row[key];
+        }
+        return undefined;
+      });
+      await this.append(...values);
+    } else {
+      await this.append(...Object.values(row));
+    }
+  }
+
+  /** Finishes the current in-flight INSERT request and waits for server acknowledgment. */
+  async flush(): Promise<void> {
+    if (this.closed || this.aborted) {
+      throw createClosedError("Batch");
+    }
+    if (this.firstErr !== null) {
+      throw this.firstErr;
+    }
+    await this.flushInternal();
+  }
+
+  /** Flushes remaining buffered rows, waits for commit, and closes the batch. */
+  async send(): Promise<void> {
+    if (this.aborted) {
+      throw createClosedError("Batch");
+    }
+    if (this.closed) {
+      if (this.firstErr !== null) throw this.firstErr;
+      return;
+    }
+    try {
+      await this.flushInternal();
+    } finally {
+      this.closed = true;
+    }
+  }
+
+  /** Cancels any in-flight streaming INSERT without committing pending rows. */
+  async abort(): Promise<void> {
+    if (this.closed || this.aborted) return;
+    this.aborted = true;
+    if (this.writer) {
+      const w = this.writer;
+      const p = this.inFlightPromise;
+      this.writer = null;
+      this.inFlightPromise = null;
+      this.pending = 0;
+      await w.abort(new Error("coordinatordb: batch aborted")).catch(() => {});
+      await p?.catch(() => {});
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.abort();
+  }
+
+  private ensureStream(): void {
+    if (this.writer) return;
+    const stream = new TransformStream<Uint8Array, Uint8Array>();
+    this.writer = stream.writable.getWriter();
+
+    const req: InsertRequest = {
+      database: this.database,
+      query: this.query,
+      headers: this.headers,
+      body: stream.readable,
+      timeoutMs: this.timeoutMs,
+      signal: this.signal,
+    };
+
+    // Start streaming HTTP POST immediately; errors are collected in flushInternal / handleWriteError.
+    this.inFlightPromise = this.submitter.submitInsert(req);
+    this.inFlightPromise.catch(() => {});
+  }
+
+  private async flushInternal(): Promise<void> {
+    if (!this.writer) {
+      if (this.firstErr !== null) throw this.firstErr;
+      return;
+    }
+    const w = this.writer;
+    const p = this.inFlightPromise!;
+    const flushedRows = this.pending;
+    this.writer = null;
+    this.inFlightPromise = null;
+    this.pending = 0;
+
+    let closeErr: unknown = null;
+    try {
+      await w.close();
+    } catch (err) {
+      closeErr = err;
+    }
+
+    try {
+      await p;
+    } catch (serverErr) {
+      this.firstErr = serverErr;
+      throw serverErr;
+    }
+
+    if (closeErr !== null) {
+      this.firstErr = closeErr;
+      throw closeErr;
+    }
+    this.sent += flushedRows;
+  }
+
+  private async handleWriteError(writeErr: unknown): Promise<unknown> {
+    const w = this.writer;
+    const p = this.inFlightPromise;
+    this.writer = null;
+    this.inFlightPromise = null;
+    this.pending = 0;
+
+    if (w) {
+      await w.abort(writeErr).catch(() => {});
+    }
+    if (p) {
+      try {
+        await p;
+      } catch (serverErr) {
+        this.firstErr = serverErr;
+        return serverErr;
+      }
+    }
+    this.firstErr = writeErr;
+    return writeErr;
+  }
+}
+
+function encodeValuesRow(values: unknown[]): Uint8Array {
+  const parts = values.map((v) => formatSQLLiteral(v));
+  return UTF8_ENCODER.encode(`(${parts.join(",")})\n`);
+}
+
+function encodeTSVRow(values: unknown[]): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (i > 0) {
+      chunks.push(TAB_BYTE);
+      total += 1;
+    }
+    const v = values[i];
+    if (v === null || v === undefined) {
+      chunks.push(NULL_TSV_BYTES);
+      total += 2;
+    } else if (v instanceof Uint8Array) {
+      const escaped = escapeTSVBytes(v);
+      chunks.push(escaped);
+      total += escaped.length;
+    } else {
+      const text = formatHTTPParam(v);
+      const escaped = escapeTSVBytes(UTF8_ENCODER.encode(text));
+      chunks.push(escaped);
+      total += escaped.length;
+    }
+  }
+  chunks.push(NEWLINE_BYTE);
+  total += 1;
+
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+const TAB_BYTE = new Uint8Array([0x09]);
+const NEWLINE_BYTE = new Uint8Array([0x0a]);
+const NULL_TSV_BYTES = new Uint8Array([0x5c, 0x4e]); // \N
+
+function normalizeBatchInsertSQL(
+  insertSQL: string,
+  format: string
+): { prefix: string; columns: string[] } {
+  let trimmed = stripTrailingSemicolons(insertSQL).trim();
+  if (leadingKeyword(trimmed) !== "INSERT") {
+    throw new Error(`coordinatordb: prepareBatch requires an INSERT statement, got ${JSON.stringify(insertSQL)}`);
+  }
+
+  const fmtStart = trailingFormatClauseStart(trimmed);
+  if (fmtStart >= 0) {
+    trimmed = trimmed.slice(0, fmtStart).trim();
+  } else if (/\s+VALUES$/i.test(trimmed)) {
+    trimmed = trimmed.replace(/\s+VALUES$/i, "").trim();
+  }
+
+  const columns = extractInsertColumnList(trimmed);
+  return { prefix: `${trimmed} FORMAT ${format}`, columns };
+}
