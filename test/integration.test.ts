@@ -87,7 +87,7 @@ async function spawnServer(binary: string, usersXML = ""): Promise<LiveServer> {
   const proc = spawn(
     binary,
     ["serve", "--path", dataDir, "--addr", `127.0.0.1:${tcpPort}`, "--config", cfgPath],
-    { stdio: "pipe" }
+    { stdio: "ignore" }
   );
   const httpURL = `http://127.0.0.1:${httpPort}`;
   try {
