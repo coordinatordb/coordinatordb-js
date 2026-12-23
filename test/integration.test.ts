@@ -8,15 +8,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  AuthenticationError,
+  Client,
   CoordinatorDate,
   Decimal,
   ErrorCode,
   Format,
+  PermissionError,
+  QueryResult,
+  SqlError,
   UUID,
+  connect,
   isClientError,
   isErrorCode,
-  open,
-  openDSN,
+  quoteIdentifier,
+  type ClientOptions,
+  type Executor,
   type FormatName,
 } from "../src/index.js";
 import * as web from "../src/web.js";
@@ -125,7 +132,12 @@ function uniqueName(prefix: string): string {
   return `${prefix}_${Date.now()}_${++seq}`;
 }
 
-describe("Live CoordinatorDB Integration Tests", () => {
+async function countRows(ex: Executor, table: string): Promise<bigint> {
+  const res = await ex.query(`SELECT count() FROM ${quoteIdentifier(table)}`);
+  return res.scalar<bigint>();
+}
+
+describe("Live CoordinatorDB Integration Tests (Variant 3 Immutable Scoped Client)", () => {
   let srv: LiveServer | undefined;
 
   before(async () => {
@@ -145,23 +157,27 @@ describe("Live CoordinatorDB Integration Tests", () => {
     await stopServer(srv);
   });
 
-  it("pings and reads serverVersion over Node (ESM+CJS) and Web Fetch (ESM+CJS, including browser CORS GET /)", async (t) => {
+  it("pings and reads version() over Node (ESM+CJS) and Web Fetch (ESM+CJS, including browser CORS GET /)", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary or COORDINATORDB_HTTP_URL available");
     const cjsNode = requireCjs(path.resolve(process.cwd(), "dist/cjs/index.js")) as {
-      open: typeof open;
+      connect: typeof connect;
+      Client: typeof Client;
     };
     const cjsWeb = requireCjs(path.resolve(process.cwd(), "dist/cjs/web.js")) as {
-      open: typeof web.open;
+      connect: typeof web.connect;
+      Client: typeof web.Client;
     };
 
-    const entrypoints: Array<[string, typeof open]> = [
-      ["esm-node", open],
-      ["esm-web", web.open],
-      ["cjs-node", cjsNode.open],
-      ["cjs-web", cjsWeb.open],
+    const entrypoints: Array<[string, (o?: ClientOptions | string) => Client | web.Client]> = [
+      ["esm-node-connect", connect],
+      ["esm-node-Client.connect", (o) => Client.connect(o)],
+      ["esm-web-connect", web.connect],
+      ["esm-web-Client.connect", (o) => web.Client.connect(o)],
+      ["cjs-node-connect", cjsNode.connect],
+      ["cjs-web-connect", cjsWeb.connect],
     ];
-    for (const [label, openFn] of entrypoints) {
-      const client = openFn({ addr: srv.httpURL });
+    for (const [label, connectFn] of entrypoints) {
+      const client = connectFn({ addr: srv.httpURL });
       try {
         const res = await client.ping();
         assert.equal(res.ok, true, label);
@@ -169,7 +185,7 @@ describe("Live CoordinatorDB Integration Tests", () => {
         assert.equal(typeof res.latencyMs, "number", label);
         assert.ok(Number.isFinite(res.latencyMs) && res.latencyMs >= 0, label);
         assert.equal(res.endpoint, srv.httpURL, label);
-        const ver = await client.serverVersion();
+        const ver = await client.version();
         assert.ok(ver.trim().length > 0, label);
       } finally {
         await client.close();
@@ -182,7 +198,7 @@ describe("Live CoordinatorDB Integration Tests", () => {
     let seenACAO: string | null = null;
     (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope = function WorkerGlobalScope() {};
     try {
-      const corsClient = web.open({
+      const corsClient = web.connect({
         addr: srv.httpURL,
         fetch: async (input, init) => {
           seenPingURL = String(input);
@@ -210,9 +226,134 @@ describe("Live CoordinatorDB Integration Tests", () => {
     }
   });
 
+  it("supports scoped clones, hooks, unified Executor methods, and Parquet file export/import round-trip", async (t) => {
+    if (!srv) return t.skip("no coordinator-db binary available");
+    const hookEvents: string[] = [];
+    const root = Client.connect({
+      addr: srv.httpURL,
+      hooks: {
+        onBeforeRequest() {
+          hookEvents.push("before");
+        },
+        onAfterResponse() {
+          hookEvents.push("after");
+        },
+      },
+    });
+    const dbName = uniqueName("js_v3_db");
+    const tbl = uniqueName("js_v3_tbl");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cdb-js-io-"));
+    const pqFile = path.join(tmpDir, "export.parquet");
+
+    try {
+      await root.exec(`CREATE DATABASE IF NOT EXISTS ${quoteIdentifier(dbName)}`);
+      const dbs = await (await root.query("SHOW DATABASES")).column<string>(0);
+      assert.ok(dbs.includes(dbName));
+
+      // Scoped clone targeting dbName with shared transport & non-owning close
+      const scoped = root.withDatabase(dbName).withHeader("X-App", "v3-test");
+      assert.equal(scoped.transport, root.transport);
+
+      const execRes = await scoped.exec(
+        `CREATE TABLE "${tbl}" (id UInt64, label String, amount Decimal(10, 2)) ORDER BY id`
+      );
+      assert.equal(execRes.httpStatus, 200);
+      assert.equal(execRes.endpoint, srv.httpURL);
+      assert.ok(hookEvents.includes("before") && hookEvents.includes("after"));
+
+      // DESCRIBE TABLE via query()
+      const descRes = await scoped.query<{ name: string; type: string }>(
+        `DESCRIBE TABLE "${tbl}"`
+      );
+      assert.ok(descRes instanceof QueryResult);
+      const cols = await descRes.all();
+      assert.deepEqual(
+        cols.map((c) => c.name),
+        ["id", "label", "amount"]
+      );
+
+      // insert(): row objects and async generator
+      const ins1 = await scoped.insert(tbl, [
+        { label: "first", id: 1, amount: Decimal.parse("10.50") },
+        { label: "second", id: 2, amount: Decimal.parse("20.00") },
+      ]);
+      assert.equal(ins1.rowsSent, 2);
+      assert.equal(ins1.batches, 1);
+
+      async function* genRows() {
+        yield [3, "third", Decimal.parse("30.25")];
+        yield [4, "fourth", Decimal.parse("40.00")];
+      }
+      const ins2 = await scoped.insert(tbl, genRows(), {
+        columns: ["id", "label", "amount"],
+      });
+      assert.equal(ins2.rowsSent, 2);
+
+      assert.equal(await countRows(scoped, tbl), 4n);
+
+      // QueryResult collectors: column(), first(), meta() via scoped readOnly clone
+      const scopedRO = scoped.withReadOnly().withTimeout(5_000);
+      const qAll = await scopedRO.query<{ id: bigint; label: string }>(
+        `SELECT id, label FROM "${tbl}" ORDER BY id`
+      );
+      assert.equal(qAll.meta().httpStatus, 200);
+      assert.deepEqual(await qAll.column<string>("label"), ["first", "second", "third", "fourth"]);
+
+      const qFirst = await scopedRO.query<{ id: bigint; label: string }>(
+        `SELECT id, label FROM "${tbl}" ORDER BY id`
+      );
+      assert.deepEqual(await qFirst.first(), { id: 1n, label: "first" });
+
+      // ExportResult.saveTo() + TRUNCATE + insert(fs.createReadStream) round-trip!
+      const exp = await scopedRO.export(`SELECT * FROM "${tbl}"`, Format.Parquet);
+      assert.equal(exp.meta().httpStatus, 200);
+      await exp.saveTo(pqFile);
+      assert.ok(fs.statSync(pqFile).size > 8);
+
+      await scoped.exec(`TRUNCATE TABLE "${tbl}"`);
+      assert.equal(await countRows(scoped, tbl), 0n);
+
+      const imported = await scoped.insert(tbl, fs.createReadStream(pqFile), {
+        format: Format.Parquet,
+      });
+      assert.equal(imported.batches, 1);
+      assert.equal(await countRows(scoped, tbl), 4n);
+
+      // ExportResult.writeTo(WritableStream)
+      const expJson = await scopedRO.export(`SELECT * FROM "${tbl}"`, Format.JSONLines);
+      const chunks: Uint8Array[] = [];
+      await expJson.writeTo(
+        new WritableStream<Uint8Array>({
+          write(c) {
+            chunks.push(c);
+          },
+        })
+      );
+      const jsonText = new TextDecoder().decode(Buffer.concat(chunks));
+      assert.ok(jsonText.includes('"first"') && jsonText.includes('"fourth"'));
+
+      await scoped.exec(`DROP TABLE IF EXISTS "${tbl}"`);
+      await assert.rejects(
+        () => countRows(scoped, tbl),
+        (err: unknown) => err instanceof SqlError && isErrorCode(err, ErrorCode.UnknownTable)
+      );
+
+      // Non-owning close on scoped clones does NOT close root!
+      await scopedRO.close();
+      await scoped.close();
+      assert.equal(scoped.isClosed, true);
+      assert.equal(root.isClosed, false);
+      assert.ok((await root.version()).length > 0);
+    } finally {
+      await root.exec(`DROP DATABASE IF EXISTS ${quoteIdentifier(dbName)}`).catch(() => {});
+      await root.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("round-trips all CoordinatorDB data types with exact fidelity", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    const client = open({ addr: srv.httpURL });
+    const client = connect({ addr: srv.httpURL });
     const tbl = uniqueName("js_types");
     try {
       await client.exec(`
@@ -272,7 +413,7 @@ describe("Live CoordinatorDB Integration Tests", () => {
       const dt64Future = new Date("2200-01-01T00:00:00.000Z");
       const trickyStr = "hello\tworld\nline2\r\n 'quoted' \\back \\N emoji: 🚀";
 
-      const batch = client.prepareBatch(`INSERT INTO ${tbl}`);
+      const batch = client.batch(tbl);
       await batch.append(
         1n,
         true,
@@ -293,7 +434,7 @@ describe("Live CoordinatorDB Integration Tests", () => {
         Decimal.parse("98765432.12"),
         Decimal.parse("12345678901234567890123456.1234567891"),
         trickyStr,
-        "", // explicit empty string on Nullable(String), NOT NULL!
+        "",
         "purchase",
         "ABCDEFGH",
         new CoordinatorDate(2026, 12, 20),
@@ -399,13 +540,13 @@ describe("Live CoordinatorDB Integration Tests", () => {
         { ok: true },
         null
       );
-      await batch.send();
-      assert.equal(batch.rowsSent, 3);
+      const sendRes = await batch.send();
+      assert.equal(sendRes.rowsSent, 3);
+      assert.equal(batch.rowsSent(), 3);
 
-      const rows = await client.queryAll<Record<string, unknown>>(
-        `SELECT * FROM ${tbl} ORDER BY id`,
-        { readOnly: true }
-      );
+      const rows = await (
+        await client.withReadOnly().query<Record<string, unknown>>(`SELECT * FROM ${tbl} ORDER BY id`)
+      ).all();
       assert.equal(rows.length, 3);
       const r1 = rows[0];
       assert.equal(r1.id, 1n);
@@ -467,87 +608,88 @@ describe("Live CoordinatorDB Integration Tests", () => {
       assert.equal((r3.mp as Map<string, bigint>).get("k:1"), -9n);
       assert.deepEqual(r3.tup, ["it's", 0n]);
 
-      // JSON with embedded newlines, tabs, backslashes, and escaped quotes over TSV
       const trickyPayload = { msg: "line1\nline2\tok\\end", quote: 'say "hi" it\'s' };
-      const trickyJson = await client.queryScalar<Record<string, unknown>>(
-        "SELECT CAST(? AS JSON)",
-        { args: [trickyPayload] }
-      );
+      const trickyJson = await (
+        await client.query("SELECT CAST(? AS JSON)", [trickyPayload])
+      ).scalar<Record<string, unknown>>();
       assert.deepEqual(trickyJson, trickyPayload);
     } finally {
-      await client.exec(`DROP TABLE IF EXISTS ${tbl}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
       await client.close();
     }
   });
 
-  it("preserves lossless binary Uint8Array bytes via rawStrings: true", async (t) => {
+  it("preserves lossless binary Uint8Array bytes via client.withRawStrings()", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    const client = open({ addr: srv.httpURL });
+    const client = connect({ addr: srv.httpURL });
+    const rawRO = client.withRawStrings().withReadOnly();
     const tbl = uniqueName("js_bin");
     try {
-      await client.exec(`CREATE TABLE ${tbl} (id UInt64, payload String, fixed FixedString(8)) ORDER BY id`);
+      await client.exec(
+        `CREATE TABLE ${tbl} (id UInt64, payload String, fixed FixedString(8)) ORDER BY id`
+      );
       const raw = new Uint8Array([0x00, 0x01, 0x09, 0x0a, 0x0d, 0x27, 0x5c, 0x7f, 0x80, 0xfe, 0xff]);
       const fixedRaw = new Uint8Array([0x00, 0xff, 0xfe, 0x41, 0x00, 0x00, 0x00, 0x00]);
-      await client.exec(`INSERT INTO ${tbl} VALUES (?, ?, ?)`, { args: [1, raw, fixedRaw] });
-      const row = await client.queryOne<{ id: bigint; payload: Uint8Array; fixed: Uint8Array }>(
-        `SELECT id, payload, fixed FROM ${tbl}`,
-        { rawStrings: true, readOnly: true }
-      );
+      await client.exec(`INSERT INTO ${tbl} VALUES (?, ?, ?)`, [1, raw, fixedRaw]);
+      const row = await (
+        await rawRO.query<{ id: bigint; payload: Uint8Array; fixed: Uint8Array }>(
+          `SELECT id, payload, fixed FROM ${tbl}`
+        )
+      ).one();
       assert.deepEqual(row.payload, raw);
       assert.deepEqual(row.fixed, fixedRaw);
     } finally {
-      await client.exec(`DROP TABLE IF EXISTS ${tbl}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
       await client.close();
     }
   });
 
-  it("supports named params, untyped :name, positional args, dollar-quotes, and readOnly enforcement", async (t) => {
+  it("supports auto-detected named/positional params, typed SqlError, and readOnly PermissionError enforcement", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    const rwClient = open({ addr: srv.httpURL });
-    const roClient = open({ addr: srv.httpURL, readOnly: true });
+    const rwClient = connect({ addr: srv.httpURL });
+    const roClient = rwClient.withReadOnly();
     const tbl = uniqueName("js_ro_guard");
     try {
       await rwClient.exec(`CREATE TABLE ${tbl} (id UInt64, v String) ORDER BY id`);
 
-      const sum = await roClient.queryScalar<bigint>("SELECT {a:Int64} + {b:Int64}", {
-        params: { a: 17, b: 25 },
-      });
+      const sum = await (
+        await roClient.query("SELECT {a:Int64} + {b:Int64}", { a: 17, b: 25 })
+      ).scalar<bigint>();
       assert.equal(sum, 42n);
 
-      // Untyped :name MUST keep literal "\N" as 2-char string "\\N" (not NULL)
-      const litNull = await roClient.queryScalar<string>("SELECT :raw", {
-        params: { raw: "\\N" },
-      });
+      const litNull = await (
+        await roClient.query("SELECT :raw", { raw: "\\N" })
+      ).scalar<string>();
       assert.equal(litNull, "\\N");
 
-      // Typed Date32 param for pre-1970 and post-2149 dates
-      const d32Param = await roClient.queryScalar<CoordinatorDate>("SELECT {d:Date32}", {
-        params: { d: new CoordinatorDate(1950, 5, 15) },
-      });
+      const d32Param = await (
+        await roClient.query("SELECT {d:Date32}", { d: new CoordinatorDate(1950, 5, 15) })
+      ).scalar<CoordinatorDate>();
       assert.equal(d32Param.toString(), "1950-05-15");
 
-      const arrLen = await roClient.queryScalar<bigint>("SELECT length({nums:Array(Int64)})", {
-        params: { nums: [10, 20, 30, 40] },
-      });
+      const arrLen = await (
+        await roClient.query("SELECT length({nums:Array(Int64)})", { nums: [10, 20, 30, 40] })
+      ).scalar<bigint>();
       assert.equal(arrLen, 4n);
 
-      // Positional '?' args including Uint8Array, Decimal, CoordinatorDate (Date32), Array, Map, null
-      const dq = await roClient.queryScalar<string>(
-        "SELECT concat($$question ? inside$$, ' ? ', /* ? */ ?, '') -- ?\n",
-        { args: ["ok"] }
-      );
+      const dq = await (
+        await roClient.query(
+          "SELECT concat($$question ? inside$$, ' ? ', /* ? */ ?, '') -- ?\n",
+          ["ok"]
+        )
+      ).scalar<string>();
       assert.equal(dq, "question ? inside ? ok");
 
-      const posRow = await roClient.queryOne<{
-        b: Uint8Array;
-        dec: Decimal;
-        d: CoordinatorDate;
-        d32: CoordinatorDate;
-        arr: Uint8Array[];
-        mp: Map<Uint8Array, number>;
-        n: null;
-      }>("SELECT ? AS b, ? AS dec, ? AS d, ? AS d32, ? AS arr, ? AS mp, ? AS n", {
-        args: [
+      const posRow = await (
+        await roClient.withRawStrings().query<{
+          b: Uint8Array;
+          dec: Decimal;
+          d: CoordinatorDate;
+          d32: CoordinatorDate;
+          arr: Uint8Array[];
+          mp: Map<Uint8Array, number>;
+          n: null;
+        }>("SELECT ? AS b, ? AS dec, ? AS d, ? AS d32, ? AS arr, ? AS mp, ? AS n", [
           new Uint8Array([0x00, 0xff, 0xfe]),
           Decimal.parse("12345678901234567890.1234567891"),
           new CoordinatorDate(2026, 12, 20),
@@ -555,43 +697,54 @@ describe("Live CoordinatorDB Integration Tests", () => {
           ["a,b", "it's"],
           new Map([["k", 7]]),
           null,
-        ],
-        rawStrings: true,
-      });
+        ])
+      ).one();
       assert.deepEqual(posRow.b, new Uint8Array([0x00, 0xff, 0xfe]));
       assert.equal(posRow.dec.toString(), "12345678901234567890.1234567891");
       assert.equal(posRow.d.toString(), "2026-12-20");
       assert.equal(posRow.d32.toString(), "1950-05-15");
       assert.equal(posRow.n, null);
 
-      // ReadOnly enforcement: reject every mutating path and confirm 0 rows mutated
+      // Typed SqlError on unknown table
+      await assert.rejects(
+        () => roClient.query("SELECT * FROM definitely_missing_table_xyz"),
+        (err: unknown) => err instanceof SqlError && isErrorCode(err, ErrorCode.UnknownTable)
+      );
+
+      // ReadOnly enforcement -> PermissionError (403 READ_ONLY)
       await assert.rejects(
         () => roClient.exec("CREATE TABLE ro_deny_test (id UInt64) ORDER BY id"),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
       await assert.rejects(
         () => roClient.exec(`INSERT INTO ${tbl} VALUES (1, 'no')`),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
       await assert.rejects(
-        () => roClient.exec(`DROP TABLE ${tbl}`),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        () => roClient.exec(`DROP TABLE ${quoteIdentifier(tbl)}`),
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
       await assert.rejects(
-        () => roClient.queryAll(`INSERT INTO ${tbl} VALUES (2, 'no') RETURNING id`),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        async () => (await roClient.query(`INSERT INTO ${tbl} VALUES (2, 'no') RETURNING id`)).all(),
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
       assert.throws(
-        () => roClient.prepareBatch(`INSERT INTO ${tbl} (id, v)`),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        () => roClient.batch(tbl, { columns: ["id", "v"] }),
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
       await assert.rejects(
-        () => roClient.insertStream(`INSERT INTO ${tbl}`, Format.JSONLines, '{"id":3,"v":"no"}\n'),
-        (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
+        () => roClient.insert(tbl, '{"id":3,"v":"no"}\n', { format: Format.JSONLines }),
+        (err: unknown) =>
+          err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly) && err.httpStatus === 403
       );
-      assert.equal(await rwClient.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 0n);
+      assert.equal(await countRows(rwClient, tbl), 0n);
     } finally {
-      await rwClient.exec(`DROP TABLE IF EXISTS ${tbl}`).catch(() => {});
+      await rwClient.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
       await roClient.close();
       await rwClient.close();
     }
@@ -599,7 +752,7 @@ describe("Live CoordinatorDB Integration Tests", () => {
 
   it("streams 10,000 batch rows (SQLValues + TSV with Array/Map), exports/imports Parquet/XLSX/Arrow/JSONLines", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    const client = open({ addr: srv.httpURL });
+    const client = connect({ addr: srv.httpURL });
     const srcTbl = uniqueName("js_batch_src");
     const dstTbl = uniqueName("js_batch_dst");
     try {
@@ -611,39 +764,41 @@ describe("Live CoordinatorDB Integration Tests", () => {
       );
 
       // 1. 10,000 rows in Format.SQLValues
-      const batch = client.prepareBatch(`INSERT INTO ${srcTbl} (id, kind, amount)`);
+      const batch = client.batch(srcTbl, { columns: ["id", "kind", "amount"] });
       for (let i = 1; i <= 10_000; i++) {
         await batch.append(i, i % 2 === 0 ? "click" : "purchase", Decimal.parse("2.50"));
       }
-      await batch.send();
-      assert.equal(batch.rowsSent, 10_000);
+      const b1Res = await batch.send();
+      assert.equal(b1Res.rowsSent, 10_000);
+      assert.equal(b1Res.batches, 1);
 
       // 2. 5,000 rows in Format.TSV with auto-flush batchSize=1000
-      const tsvBatch = client.prepareBatch(`INSERT INTO ${srcTbl} (id, kind, amount)`, {
+      const tsvBatch = client.batch(`INSERT INTO ${srcTbl} (id, kind, amount)`, {
         batchSize: 1_000,
         format: Format.TSV,
       });
       for (let i = 10_001; i <= 15_000; i++) {
         await tsvBatch.appendObject({ id: i, kind: "tsv_event", amount: Decimal.parse("1.00") });
       }
-      await tsvBatch.send();
-      assert.equal(tsvBatch.rowsSent, 5_000);
+      const b2Res = await tsvBatch.send();
+      assert.equal(b2Res.rowsSent, 5_000);
+      assert.equal(b2Res.batches, 5);
 
       // 3. Aborted batch discards rows
-      const aborted = client.prepareBatch(`INSERT INTO ${srcTbl} (id, kind, amount)`);
+      const aborted = client.batch(srcTbl, { columns: ["id", "kind", "amount"] });
       await aborted.append(999_999, "aborted", Decimal.parse("9.99"));
       await aborted.abort();
 
-      const cnt = await client.queryScalar<bigint>(`SELECT count() FROM ${srcTbl}`);
-      assert.equal(cnt, 15_000n);
+      assert.equal(await countRows(client, srcTbl), 15_000n);
 
-      // 3b. TSV batch with special escapes (literal \N, NULL, single quotes/commas/backslashes/tabs in Array & Map)
+      // 3b. TSV batch with special escapes
       const escTbl = uniqueName("js_tsv_esc");
       await client.exec(
         `CREATE TABLE ${escTbl} (id UInt64, txt Nullable(String), tags Array(String), attrs Map(String, Int64)) ORDER BY id`
       );
       try {
-        const escBatch = client.prepareBatch(`INSERT INTO ${escTbl} (id, txt, tags, attrs)`, {
+        const escBatch = client.batch(escTbl, {
+          columns: ["id", "txt", "tags", "attrs"],
           format: Format.TSV,
         });
         await escBatch.append(
@@ -657,12 +812,14 @@ describe("Live CoordinatorDB Integration Tests", () => {
         );
         await escBatch.append(2, null, [], new Map());
         await escBatch.send();
-        const escRows = await client.queryAll<{
-          id: bigint;
-          txt: string | null;
-          tags: string[];
-          attrs: Map<string, bigint>;
-        }>(`SELECT id, txt, tags, attrs FROM ${escTbl} ORDER BY id`);
+        const escRows = await (
+          await client.query<{
+            id: bigint;
+            txt: string | null;
+            tags: string[];
+            attrs: Map<string, bigint>;
+          }>(`SELECT id, txt, tags, attrs FROM ${escTbl} ORDER BY id`)
+        ).all();
         assert.equal(escRows[0].txt, "\\N");
         assert.deepEqual(escRows[0].tags, ["it's", "a\\b", "x\ty", "a,b"]);
         assert.equal(escRows[0].attrs.get("k:1"), 10n);
@@ -671,10 +828,10 @@ describe("Live CoordinatorDB Integration Tests", () => {
         assert.deepEqual(escRows[1].tags, []);
         assert.equal(escRows[1].attrs.size, 0);
       } finally {
-        await client.exec(`DROP TABLE IF EXISTS ${escTbl}`).catch(() => {});
+        await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(escTbl)}`).catch(() => {});
       }
 
-      // 4. Full exportBytes/exportStream + insertStream round-trip across 6 formats!
+      // 4. Full export() + insert() round-trip across 6 formats
       const formatsToRoundTrip: FormatName[] = [
         Format.Parquet,
         Format.CSVWithNames,
@@ -683,17 +840,18 @@ describe("Live CoordinatorDB Integration Tests", () => {
         Format.ArrowStream,
         Format.XLSX,
       ];
+      const ro = client.withReadOnly();
       for (const fmt of formatsToRoundTrip) {
         const fmtDst = uniqueName(`js_fmt_${fmt}`);
         await client.exec(
           `CREATE TABLE ${fmtDst} (id UInt64, kind String, amount Decimal(12, 2)) ORDER BY (kind, id)`
         );
         try {
-          const bytes = await client.exportBytes(
+          const exp = await ro.export(
             `SELECT id, kind, amount FROM ${srcTbl} WHERE id <= 25 ORDER BY id`,
-            fmt,
-            { readOnly: true }
+            fmt
           );
+          const bytes = await exp.bytes();
           if (fmt === Format.Parquet) {
             assert.equal(new TextDecoder().decode(bytes.subarray(0, 4)), "PAR1");
             assert.equal(new TextDecoder().decode(bytes.subarray(bytes.length - 4)), "PAR1");
@@ -703,37 +861,32 @@ describe("Live CoordinatorDB Integration Tests", () => {
             assert.ok(bytes.length > 0, fmt);
           }
 
-          await client.insertStream(`INSERT INTO ${fmtDst}`, fmt, bytes);
-          assert.equal(await client.queryScalar<bigint>(`SELECT count() FROM ${fmtDst}`), 25n, `${fmt} bytes`);
+          await client.insert(fmtDst, bytes, { format: fmt });
+          assert.equal(await countRows(client, fmtDst), 25n, `${fmt} bytes`);
 
-          // Streaming exportStream -> insertStream pipe
-          const stream = await client.exportStream(
+          const expStream = await ro.export(
             `SELECT id, kind, amount FROM ${srcTbl} WHERE id > 25 AND id <= 40 ORDER BY id`,
-            fmt,
-            { readOnly: true }
+            fmt
           );
-          await client.insertStream(`INSERT INTO ${fmtDst}`, fmt, stream);
-          assert.equal(await client.queryScalar<bigint>(`SELECT count() FROM ${fmtDst}`), 40n, `${fmt} stream`);
+          await client.insert(fmtDst, expStream.stream(), { format: fmt });
+          assert.equal(await countRows(client, fmtDst), 40n, `${fmt} stream`);
         } finally {
-          await client.exec(`DROP TABLE IF EXISTS ${fmtDst}`).catch(() => {});
+          await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(fmtDst)}`).catch(() => {});
         }
       }
     } finally {
-      await client.exec(`DROP TABLE IF EXISTS ${srcTbl}`).catch(() => {});
-      await client.exec(`DROP TABLE IF EXISTS ${dstTbl}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(srcTbl)}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(dstTbl)}`).catch(() => {});
       await client.close();
     }
   });
 
   it("streams 100,000 rows in O(1) memory with for-await, early break, and immediate follow-up on Node and Web Fetch", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    for (const openFn of [open, web.open]) {
-      const client = openFn({ addr: srv.httpURL });
+    for (const connectFn of [connect, web.connect]) {
+      const client = connectFn({ addr: srv.httpURL }).withReadOnly();
       try {
-        const rows = await client.query<{ number: bigint }>(
-          "SELECT number FROM numbers(100000)",
-          { readOnly: true }
-        );
+        const rows = await client.query<{ number: bigint }>("SELECT number FROM numbers(100000)");
         let count = 0n;
         let sum = 0n;
         for await (const row of rows) {
@@ -743,10 +896,8 @@ describe("Live CoordinatorDB Integration Tests", () => {
         assert.equal(count, 100_000n);
         assert.equal(sum, (99_999n * 100_000n) / 2n);
 
-        // Early break closes cleanly and immediately allows another query on the same client
         const early = await client.query<{ number: bigint }>(
-          "SELECT number, repeat('a', 64) AS pad FROM numbers(25000)",
-          { readOnly: true }
+          "SELECT number, repeat('a', 64) AS pad FROM numbers(25000)"
         );
         let seen = 0;
         for await (const _row of early) {
@@ -754,18 +905,18 @@ describe("Live CoordinatorDB Integration Tests", () => {
           if (seen === 5) break;
         }
         assert.equal(seen, 5);
-        assert.equal(await client.queryScalar<number>("SELECT 12345", { readOnly: true }), 12345);
+        assert.equal(await (await client.query("SELECT 12345")).scalar<number>(), 12345);
       } finally {
         await client.close();
       }
     }
   });
 
-  it("supports stateful Session, interactive MVCC Tx, savepoints, read-your-own-writes, and multi-host failover", async (t) => {
+  it("supports stateful Session, interactive MVCC Tx, scoped savepoints, conflict retries, and multi-host failover", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
     const dead = await freePort();
     const liveHostPort = srv.httpURL.replace(/^http:\/\//, "");
-    const client = openDSN(`coordinatordb://127.0.0.1:${dead},${liveHostPort}/default`);
+    const client = Client.connect(`coordinatordb://127.0.0.1:${dead},${liveHostPort}/default`);
     const tbl = uniqueName("js_tx");
     const altDB = uniqueName("js_sess_db");
 
@@ -773,66 +924,85 @@ describe("Live CoordinatorDB Integration Tests", () => {
       const pingRes = await client.ping();
       assert.equal(pingRes.ok, true);
       assert.equal(pingRes.message, "Ok.");
-      assert.equal(typeof pingRes.latencyMs, "number");
-      assert.ok(Number.isFinite(pingRes.latencyMs) && pingRes.latencyMs >= 0);
       assert.equal(pingRes.endpoint, srv.httpURL);
       await client.exec(`CREATE TABLE ${tbl} (id UInt64, note String) ORDER BY id`);
-      await client.exec(`CREATE DATABASE ${altDB}`);
+      await client.exec(`CREATE DATABASE ${quoteIdentifier(altDB)}`);
 
-      // 1. Stateful Session: USE, TEMP TABLE, PREPARE/EXECUTE/DEALLOCATE, active stream guard
-      const sess = client.newSession({ timeoutSec: 60 });
-      try {
-        await sess.exec(`USE ${altDB}`);
-        assert.equal(await sess.queryScalar<string>("SELECT current_database()"), altDB);
+      // 1. Scoped Session via client.session(): useDatabase, set, TEMP TABLE, prepare/executePrepared/deallocate, active stream guard
+      await client.session(
+        async (sess) => {
+          await sess.useDatabase(altDB);
+          assert.equal(await (await sess.query("SELECT current_database()")).scalar<string>(), altDB);
+          const sessDbs = await (await sess.query("SHOW DATABASES")).column<string>(0);
+          assert.ok(sessDbs.includes(altDB));
 
-        await sess.exec("CREATE TEMPORARY TABLE tmp_js (id UInt64, v String)");
-        await sess.exec("INSERT INTO tmp_js VALUES (1, 'a'), (2, 'b')");
-        assert.equal(await sess.queryScalar<bigint>("SELECT count() FROM tmp_js"), 2n);
+          await sess.set("max_query_time", 30);
 
-        await sess.exec("PREPARE add_js AS SELECT $1 + $2 AS total");
-        assert.equal(await sess.queryScalar<number>("EXECUTE add_js(19, 23)"), 42);
-        await sess.exec("DEALLOCATE add_js");
+          await sess.exec("CREATE TEMPORARY TABLE tmp_js (id UInt64, v String)");
+          await sess.insert("tmp_js", [
+            [1, "a"],
+            [2, "b"],
+          ]);
+          assert.equal(await countRows(sess, "tmp_js"), 2n);
 
-        const openCursor = await sess.query("SELECT 1 AS x");
-        await assert.rejects(
-          () => sess.exec("SELECT 2"),
-          (err: unknown) => isClientError(err, "SESSION_BUSY")
-        );
-        await openCursor.close();
-        await sess.exec("SELECT 2");
-      } finally {
-        await sess.close();
-      }
+          await sess.prepare("add_js", "SELECT $1 + $2 AS total");
+          const prepRes = await sess.executePrepared("add_js", [19, 23]);
+          assert.equal(await prepRes.scalar<number>(), 42);
+          await sess.deallocate("add_js");
 
-      // 2. Interactive Tx: read-your-own-writes, MVCC isolation, Tx.prepareBatch, savepoints
-      const tx = await client.beginTx();
+          const openCursor = await sess.query("SELECT 1 AS x");
+          await assert.rejects(
+            () => sess.exec("SELECT 2"),
+            (err: unknown) => isClientError(err, "SESSION_BUSY")
+          );
+          await openCursor.close();
+          await sess.exec("SELECT 2");
+        },
+        { timeoutSec: 60 }
+      );
+
+      // 2. Manual Tx via client.beginTransaction(): unified Executor, read-your-own-writes, MVCC isolation, scoped + manual savepoints
+      const tx = await client.beginTransaction();
       try {
         assert.equal(tx.inTransaction, true);
-        await tx.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, { args: [1, "uncommitted"] });
+        await tx.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, [1, "uncommitted"]);
 
-        // Inside tx: sees row 1!
-        assert.equal(await tx.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 1n);
-        // Outside tx: MVCC isolation hides uncommitted row 1!
-        assert.equal(await client.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 0n);
+        assert.equal(await countRows(tx, tbl), 1n);
+        assert.equal(await countRows(client, tbl), 0n);
 
-        await tx.savepoint("sp1");
-        await tx.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, { args: [2, "discarded"] });
-        await tx.rollbackTo("sp1");
-        await tx.releaseSavepoint("sp1");
+        // Scoped savepoint auto-rollback on error
+        await assert.rejects(
+          () =>
+            tx.savepoint("sp_auto_rb", async (t2) => {
+              await t2.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, [2, "discarded"]);
+              throw new Error("undo savepoint");
+            }),
+          /undo savepoint/
+        );
 
-        const txBatch = tx.prepareBatch(`INSERT INTO ${tbl} (id, note)`);
+        // Scoped savepoint auto-release on success
+        await tx.savepoint("sp_auto_ok", async (t2) => {
+          await t2.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, [20, "kept_from_sp"]);
+        });
+
+        // Manual savepoint
+        await tx.savepoint("sp_manual");
+        await tx.exec(`INSERT INTO ${tbl} VALUES (?, ?)`, [999, "discarded_manual"]);
+        await tx.rollbackTo("sp_manual");
+        await tx.releaseSavepoint("sp_manual");
+
+        const txBatch = tx.batch(tbl, { columns: ["id", "note"] });
         await txBatch.append(3, "from_batch");
-        await txBatch.send();
+        const txBatchRes = await txBatch.send();
+        assert.equal(txBatchRes.rowsSent, 1);
 
-        // Tx.insertStream + Tx.exportBytes inside same uncommitted MVCC transaction
-        await tx.insertStream(
-          `INSERT INTO ${tbl} (id, note)`,
-          Format.JSONLines,
-          '{"id":4,"note":"from_tx_stream"}\n'
-        );
-        const txJson = new TextDecoder().decode(
-          await tx.exportBytes(`SELECT id, note FROM ${tbl} ORDER BY id`, Format.JSONLines)
-        );
+        // tx.insert() + tx.export() inside same uncommitted MVCC transaction
+        await tx.insert(tbl, '{"id":4,"note":"from_tx_stream"}\n', {
+          columns: ["id", "note"],
+          format: Format.JSONLines,
+        });
+        const txExp = await tx.export(`SELECT id, note FROM ${tbl} ORDER BY id`, Format.JSONLines);
+        const txJson = new TextDecoder().decode(await txExp.bytes());
         assert.ok(txJson.includes("from_tx_stream"));
 
         await tx.commit();
@@ -841,53 +1011,51 @@ describe("Live CoordinatorDB Integration Tests", () => {
         throw err;
       }
 
-      const ids = (
-        await client.queryAll<{ id: bigint }>(`SELECT id FROM ${tbl} ORDER BY id`)
-      ).map((r) => r.id);
-      assert.deepEqual(ids, [1n, 3n, 4n]);
+      const ids = await (await client.query(`SELECT id FROM ${tbl} ORDER BY id`)).column<bigint>("id");
+      assert.deepEqual(ids, [1n, 3n, 4n, 20n]);
 
-      // 2b. Unsupported isolation level rejected explicitly (CLIENT_CONTRACT.md §3.5)
+      // 2b. Unsupported isolation level rejected explicitly
       await assert.rejects(
-        () => client.beginTx({ isolation: "SERIALIZABLE" }),
+        () => client.beginTransaction({ isolation: "SERIALIZABLE" }),
         (err: unknown) => isClientError(err, "INVALID_CONFIG")
       );
 
-      // 2c. Read-only standalone Session rejects DDL/DML writes with ErrCode.ReadOnly
-      const roSess = client.newSession({ readOnly: true });
+      // 2c. Read-only standalone Session rejects DDL/DML writes with PermissionError
+      const roSess = client.openSession({ readOnly: true });
       try {
-        assert.equal(await roSess.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 3n);
+        assert.equal(await countRows(roSess, tbl), 4n);
         await assert.rejects(
           () => roSess.exec(`INSERT INTO ${tbl} VALUES (88, 'ro_sess_denied')`),
-          (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly)
+          (err: unknown) => err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly)
         );
       } finally {
         await roSess.close();
       }
 
-      // 3. Read-only Tx rejects writes with ErrCode.ReadOnly
-      const roTx = await client.beginTx({ readOnly: true });
+      // 3. Read-only Tx rejects writes with PermissionError
+      const roTx = await client.beginTransaction({ readOnly: true });
       try {
-        assert.equal(await roTx.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 3n);
+        assert.equal(await countRows(roTx, tbl), 4n);
         await assert.rejects(
           () => roTx.exec(`INSERT INTO ${tbl} VALUES (99, 'denied')`),
-          (err: unknown) => isErrorCode(err, ErrorCode.ReadOnly)
+          (err: unknown) => err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly)
         );
       } finally {
         await roTx.rollback();
       }
 
-      // 4. Failed callback in client.tx() rolls back cleanly
+      // 4. Failed callback in client.transaction() rolls back cleanly
       await assert.rejects(
         () =>
-          client.tx(async (tx2) => {
+          client.transaction(async (tx2) => {
             await tx2.exec(`INSERT INTO ${tbl} VALUES (777, 'rolled_back')`);
             throw new Error("abort locally");
           }),
         /abort locally/
       );
-      assert.equal(await client.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 3n);
+      assert.equal(await countRows(client, tbl), 4n);
 
-      // 5. Real concurrent MVCC TRANSACTION_CONFLICT + automatic maxRetries
+      // 5. Real concurrent MVCC TRANSACTION_CONFLICT + automatic retries
       const retryTbl = uniqueName("js_tx_retry");
       await client.exec(`CREATE TABLE ${retryTbl} (id UInt64, counter Int64) ORDER BY id`);
       try {
@@ -902,56 +1070,64 @@ describe("Live CoordinatorDB Integration Tests", () => {
         });
 
         let tx2Attempts = 0;
-        const p1 = client.tx(
+        const p1 = client.transaction(
           async (txA) => {
-            const cur = await txA.queryScalar<bigint>(`SELECT counter FROM ${retryTbl} WHERE id = 1`);
+            const cur = await (
+              await txA.query(`SELECT counter FROM ${retryTbl} WHERE id = 1`)
+            ).scalar<bigint>();
             tx1ReadyResolve();
             await tx2Started;
-            await txA.exec(`UPDATE ${retryTbl} SET counter = ? WHERE id = 1`, { args: [cur + 1n] });
+            await txA.exec(`UPDATE ${retryTbl} SET counter = ? WHERE id = 1`, [cur + 1n]);
           },
-          { maxRetries: 5, retryInitialBackoffMs: 10, retryMaxBackoffMs: 50 }
+          { retries: 5, retryInitialBackoffMs: 10, retryMaxBackoffMs: 50 }
         );
         const p2 = (async () => {
           await tx1Ready;
-          await client.tx(
+          await client.transaction(
             async (txB) => {
               tx2Attempts++;
-              const cur = await txB.queryScalar<bigint>(`SELECT counter FROM ${retryTbl} WHERE id = 1`);
+              const cur = await (
+                await txB.query(`SELECT counter FROM ${retryTbl} WHERE id = 1`)
+              ).scalar<bigint>();
               if (tx2Attempts === 1) tx2StartedResolve();
               await new Promise((r) => setTimeout(r, 40));
-              await txB.exec(`UPDATE ${retryTbl} SET counter = ? WHERE id = 1`, { args: [cur + 1n] });
+              await txB.exec(`UPDATE ${retryTbl} SET counter = ? WHERE id = 1`, [cur + 1n]);
             },
-            { maxRetries: 5, retryInitialBackoffMs: 10, retryMaxBackoffMs: 50 }
+            { retries: 5, retryInitialBackoffMs: 10, retryMaxBackoffMs: 50 }
           );
         })();
         await Promise.all([p1, p2]);
         assert.ok(tx2Attempts >= 2, `expected MVCC conflict retry, got ${tx2Attempts} attempts`);
-        assert.equal(await client.queryScalar<bigint>(`SELECT counter FROM ${retryTbl} WHERE id = 1`), 2n);
+        assert.equal(
+          await (await client.query(`SELECT counter FROM ${retryTbl} WHERE id = 1`)).scalar<bigint>(),
+          2n
+        );
       } finally {
-        await client.exec(`DROP TABLE IF EXISTS ${retryTbl}`).catch(() => {});
+        await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(retryTbl)}`).catch(() => {});
       }
 
-      // 6. Multi-endpoint failover on Web Fetch transport (ping + subsequent query)
-      const webFailover = web.openDSN(`coordinatordb://127.0.0.1:${dead},${liveHostPort}/default`);
+      // 6. Multi-endpoint failover on Web Fetch transport
+      const webFailover = web.Client.connect(`coordinatordb://127.0.0.1:${dead},${liveHostPort}/default`);
       try {
         const webPing = await webFailover.ping();
         assert.equal(webPing.ok, true);
         assert.equal(webPing.message, "Ok.");
         assert.equal(webPing.endpoint, srv.httpURL);
-        assert.equal(await webFailover.queryScalar<bigint>(`SELECT count() FROM ${tbl}`), 3n);
+        assert.equal(await countRows(webFailover, tbl), 4n);
       } finally {
         await webFailover.close();
       }
     } finally {
-      await client.exec(`DROP TABLE IF EXISTS ${tbl}`).catch(() => {});
-      await client.exec(`DROP DATABASE IF EXISTS ${altDB}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
+      await client.exec(`DROP DATABASE IF EXISTS ${quoteIdentifier(altDB)}`).catch(() => {});
       await client.close();
     }
   });
 
   it("supports BM25 full-text and vector similarity search", async (t) => {
     if (!srv) return t.skip("no coordinator-db binary available");
-    const client = open({ addr: srv.httpURL });
+    const client = connect({ addr: srv.httpURL });
+    const ro = client.withReadOnly();
     const tbl = uniqueName("js_hybrid");
     try {
       await client.exec(`
@@ -962,58 +1138,63 @@ describe("Live CoordinatorDB Integration Tests", () => {
           INDEX idx_ft body TYPE full_text('simple')
         ) ORDER BY id
       `);
-      const batch = client.prepareBatch(`INSERT INTO ${tbl} (id, body, embedding)`);
+      const batch = client.batch(tbl, { columns: ["id", "body", "embedding"] });
       await batch.append(1, "CoordinatorDB columnar SQL engine with BM25 search", [0.9, 0.1, 0.0]);
       await batch.append(2, "Vector HNSW similarity retrieval", [0.1, 0.9, 0.0]);
       await batch.append(3, "Sourdough bread baking guide", [0.0, 0.0, 1.0]);
       await batch.send();
 
-      const bm25Hits = await client.queryAll<{ id: bigint; score: number }>(
-        `SELECT id, bm25(body, ?) AS score FROM ${tbl} ORDER BY score DESC LIMIT 2`,
-        { args: ["columnar BM25 search"], readOnly: true }
-      );
+      const bm25Hits = await (
+        await ro.query<{ id: bigint; score: number }>(
+          `SELECT id, bm25(body, ?) AS score FROM ${tbl} ORDER BY score DESC LIMIT 2`,
+          ["columnar BM25 search"]
+        )
+      ).all();
       assert.equal(bm25Hits[0].id, 1n);
 
-      const vecHits = await client.queryAll<{ id: bigint; dist: number }>(
-        `SELECT id, cosine_distance(embedding, ?) AS dist FROM ${tbl} ORDER BY dist ASC LIMIT 2`,
-        { args: [[0.95, 0.05, 0.0]], readOnly: true }
-      );
+      const vecHits = await (
+        await ro.query<{ id: bigint; dist: number }>(
+          `SELECT id, cosine_distance(embedding, ?) AS dist FROM ${tbl} ORDER BY dist ASC LIMIT 2`,
+          [[0.95, 0.05, 0.0]]
+        )
+      ).all();
       assert.equal(vecHits[0].id, 1n);
     } finally {
-      await client.exec(`DROP TABLE IF EXISTS ${tbl}`).catch(() => {});
+      await client.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
       await client.close();
     }
   });
 
-  it("supports HTTP Basic authentication with users.xml", async (t) => {
+  it("supports HTTP Basic authentication with users.xml and throws typed AuthenticationError", async (t) => {
     if (!srv?.binary) return t.skip("requires local coordinator-db binary");
     const password = "s3cr3t-js-pass!";
     const shaHex = crypto.createHash("sha256").update(password).digest("hex");
     const usersXML = `<coordinator>\n  <users>\n    <user>\n      <name>analyst</name>\n      <password_sha256>${shaHex}</password_sha256>\n      <admin>true</admin>\n    </user>\n  </users>\n</coordinator>\n`;
     const authSrv = await spawnServer(srv.binary, usersXML);
     try {
-      for (const openFn of [open, web.open]) {
-        const good = openFn({ addr: authSrv.httpURL, auth: { username: "analyst", password } });
+      for (const connectFn of [connect, web.connect]) {
+        const good = connectFn({ addr: authSrv.httpURL, auth: { username: "analyst", password } });
         const goodPing = await good.ping();
         assert.equal(goodPing.ok, true);
         assert.equal(goodPing.message, "Ok.");
-        assert.equal(typeof goodPing.latencyMs, "number");
-        assert.ok(Number.isFinite(goodPing.latencyMs) && goodPing.latencyMs >= 0);
         assert.equal(goodPing.endpoint, authSrv.httpURL);
-        assert.equal(await good.queryScalar<string>("SELECT current_user()", { readOnly: true }), "analyst");
+        assert.equal(
+          await (await good.withReadOnly().query("SELECT current_user()")).scalar<string>(),
+          "analyst"
+        );
         await good.close();
 
-        const bad = openFn({ addr: authSrv.httpURL, auth: { username: "analyst", password: "wrong" } });
+        const bad = connectFn({ addr: authSrv.httpURL, auth: { username: "analyst", password: "wrong" } });
         await assert.rejects(
           () => bad.ping(),
-          (err: unknown) => isErrorCode(err, ErrorCode.AuthenticationFailed)
+          (err: unknown) => err instanceof AuthenticationError && isErrorCode(err, ErrorCode.AuthenticationFailed)
         );
         await bad.close();
 
-        const anon = openFn({ addr: authSrv.httpURL });
+        const anon = connectFn({ addr: authSrv.httpURL });
         await assert.rejects(
-          () => anon.queryScalar("SELECT 1"),
-          (err: unknown) => isErrorCode(err, ErrorCode.AuthenticationRequired)
+          async () => (await anon.query("SELECT 1")).scalar(),
+          (err: unknown) => err instanceof AuthenticationError && isErrorCode(err, ErrorCode.AuthenticationRequired)
         );
         await anon.close();
       }

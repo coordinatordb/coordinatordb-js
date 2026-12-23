@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
-import { CoordinatorError, parseServerError } from "./errors.js";
+import { ConnectionError, CoordinatorError, parseServerError } from "./errors.js";
 import {
   normalizeOptions,
   type ClientOptions,
@@ -23,10 +23,13 @@ import {
   parseInTransactionHeader,
   shouldFailoverRead,
   shouldFailoverWrite,
+  wrapTransportError,
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type InsertResponse,
+  type PingOptions,
   type PingResult,
   type Transport,
 } from "./transport.js";
@@ -70,14 +73,14 @@ export class NodeHttpTransport implements Transport {
     return this.activeIdx % this.cfg.endpoints.length;
   }
 
-  async ping(signal?: AbortSignal): Promise<PingResult> {
+  async ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult> {
     const start = this.currentIndex();
     const count = this.cfg.endpoints.length;
     let lastErr: unknown;
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal);
+        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal, opts);
         this.activeIdx = idx;
         return result;
       } catch (err) {
@@ -90,11 +93,26 @@ export class NodeHttpTransport implements Transport {
     throw lastErr;
   }
 
-  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<PingResult> {
-    const urlStr = this.authHeader ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
-    const timeoutMs = this.cfg.queryTimeoutMs || this.cfg.connectTimeoutMs;
+  private async pingEndpoint(
+    ep: EndpointConfig,
+    callerSignal?: AbortSignal,
+    opts?: PingOptions
+  ): Promise<PingResult> {
+    const headers = this.buildHeaders(opts?.headers);
+    const hasAuth = hasHeaderCaseInsensitive(headers, "authorization");
+    const urlStr = hasAuth ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
+    const baseTimeout = opts?.timeoutMs !== undefined ? opts.timeoutMs : this.cfg.queryTimeoutMs;
+    const timeoutMs = baseTimeout > 0 ? baseTimeout : this.cfg.connectTimeoutMs;
     const startedAt = nowMs();
-    const { res, cleanup } = await this.sendRequest(ep, urlStr, "GET", this.buildHeaders(), undefined, timeoutMs, callerSignal);
+    const { res, cleanup } = await this.sendRequest(
+      ep,
+      urlStr,
+      "GET",
+      headers,
+      undefined,
+      timeoutMs,
+      callerSignal
+    );
     try {
       const status = res.statusCode ?? 0;
       if (status !== 200) {
@@ -168,7 +186,7 @@ export class NodeHttpTransport implements Transport {
   }
 
   private async executeEndpoint(ep: EndpointConfig, req: ExecuteRequest): Promise<ExecuteResponse> {
-    const effectiveTimeout = req.timeoutMs > 0 ? req.timeoutMs : this.cfg.queryTimeoutMs;
+    const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
     const urlStr = req.readOnly
       ? buildQueryURL(ep, this.cfg, req.database, req.sql, req.params, req.session)
       : buildQueryURL(ep, this.cfg, req.database, "", req.params, req.session);
@@ -178,6 +196,7 @@ export class NodeHttpTransport implements Transport {
       headers["Content-Type"] = "text/plain; charset=utf-8";
     }
 
+    const startedAt = nowMs();
     const { res, cleanup } = await this.sendRequest(
       ep,
       urlStr,
@@ -197,33 +216,35 @@ export class NodeHttpTransport implements Transport {
     }
 
     return {
-      body: incomingMessageToWebStream(res, cleanup),
+      body: incomingMessageToWebStream(res, cleanup, ep.baseURL),
       contentType: singleHeader(res.headers["content-type"]) ?? "",
       statusCode: status,
+      endpoint: ep.baseURL,
+      durationMs: Math.max(0, nowMs() - startedAt),
       inTransaction,
     };
   }
 
-  async insert(req: InsertRequest): Promise<void> {
+  async insert(req: InsertRequest): Promise<InsertResponse> {
     const count = this.cfg.endpoints.length;
     const replayable = typeof req.body === "string" || req.body instanceof Uint8Array;
 
     if (req.session && req.session.id) {
       const pinned = this.sessionPins.get(req.session.id);
       if (pinned !== undefined) {
-        await this.insertEndpoint(this.cfg.endpoints[pinned], req);
+        const resp = await this.insertEndpoint(this.cfg.endpoints[pinned], req);
         this.sessionPins.touch(req.session.id, req.session.timeoutSec);
-        return;
+        return resp;
       }
       const start = this.currentIndex();
       let lastErr: unknown;
       for (let offset = 0; offset < count; offset++) {
         const idx = (start + offset) % count;
         try {
-          await this.insertEndpoint(this.cfg.endpoints[idx], req);
+          const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
           this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
           this.activeIdx = idx;
-          return;
+          return resp;
         } catch (err) {
           if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
             this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
@@ -248,9 +269,9 @@ export class NodeHttpTransport implements Transport {
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        await this.insertEndpoint(this.cfg.endpoints[idx], req);
+        const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
         this.activeIdx = idx;
-        return;
+        return resp;
       } catch (err) {
         lastErr = err;
         if (!replayable || offset + 1 >= count || !shouldFailoverWrite(err, req.signal)) {
@@ -261,12 +282,13 @@ export class NodeHttpTransport implements Transport {
     throw lastErr;
   }
 
-  private async insertEndpoint(ep: EndpointConfig, req: InsertRequest): Promise<void> {
-    const effectiveTimeout = req.timeoutMs > 0 ? req.timeoutMs : this.cfg.queryTimeoutMs;
+  private async insertEndpoint(ep: EndpointConfig, req: InsertRequest): Promise<InsertResponse> {
+    const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
     const urlStr = buildQueryURL(ep, this.cfg, req.database, req.query, req.params, req.session);
     const headers = this.buildHeaders(req.headers);
     headers["Content-Type"] = "application/octet-stream";
 
+    const startedAt = nowMs();
     const { res, cleanup, abortReq } = await this.sendRequest(
       ep,
       urlStr,
@@ -285,6 +307,12 @@ export class NodeHttpTransport implements Transport {
         throw parseServerError(status, body, inTransaction);
       }
       await drainIncoming(res);
+      return {
+        statusCode: status,
+        endpoint: ep.baseURL,
+        durationMs: Math.max(0, nowMs() - startedAt),
+        inTransaction,
+      };
     } catch (err) {
       abortReq();
       throw err;
@@ -350,12 +378,20 @@ export class NodeHttpTransport implements Transport {
     timeoutMs: number,
     callerSignal?: AbortSignal
   ): Promise<{ res: http.IncomingMessage; cleanup: () => void; abortReq: () => void }> {
-    const { signal, cleanup } = createRequestAbort(timeoutMs, callerSignal);
+    const { signal, cleanup, timedOut } = createRequestAbort(timeoutMs, callerSignal);
 
     return new Promise((resolve, reject) => {
       if (signal.aborted) {
         cleanup();
-        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        reject(
+          wrapTransportError(
+            signal.reason ?? new DOMException("Aborted", "AbortError"),
+            ep.baseURL,
+            timedOut(),
+            callerSignal,
+            true
+          )
+        );
         return;
       }
 
@@ -370,6 +406,7 @@ export class NodeHttpTransport implements Transport {
       }
 
       let settled = false;
+      let socketConnected = false;
       const bodyAbort = new AbortController();
       const abortReq = (): void => {
         if (!bodyAbort.signal.aborted) {
@@ -386,7 +423,15 @@ export class NodeHttpTransport implements Transport {
           bodyAbort.abort();
         }
         cleanup();
-        reject(err);
+        reject(
+          wrapTransportError(
+            err,
+            ep.baseURL,
+            timedOut(),
+            callerSignal,
+            !socketConnected
+          )
+        );
       };
 
       const httpReq = mod.request(
@@ -404,25 +449,31 @@ export class NodeHttpTransport implements Transport {
         }
       );
 
-      if (this.cfg.connectTimeoutMs > 0) {
-        httpReq.on("socket", (socket) => {
-          if (socket.connecting) {
-            const dialTimer = setTimeout(() => {
-              httpReq.destroy(
-                Object.assign(
-                  new Error(`coordinatordb: connect timeout after ${this.cfg.connectTimeoutMs}ms`),
-                  { code: "ETIMEDOUT", dialFailed: true }
-                )
-              );
-            }, this.cfg.connectTimeoutMs);
-            dialTimer.unref?.();
-            const readyEvent = ep.scheme === "https" ? "secureConnect" : "connect";
-            socket.once(readyEvent, () => clearTimeout(dialTimer));
-            socket.once("error", () => clearTimeout(dialTimer));
-            socket.once("close", () => clearTimeout(dialTimer));
-          }
+      httpReq.on("socket", (socket) => {
+        if (!socket.connecting) {
+          socketConnected = true;
+          return;
+        }
+        const readyEvent = ep.scheme === "https" ? "secureConnect" : "connect";
+        socket.once(readyEvent, () => {
+          socketConnected = true;
         });
-      }
+
+        if (this.cfg.connectTimeoutMs > 0) {
+          const dialTimer = setTimeout(() => {
+            httpReq.destroy(
+              new ConnectionError(
+                `coordinatordb: connect timeout after ${this.cfg.connectTimeoutMs}ms (${ep.baseURL})`,
+                { dialFailed: true, timedOut: true, endpoint: ep.baseURL }
+              )
+            );
+          }, this.cfg.connectTimeoutMs);
+          dialTimer.unref?.();
+          socket.once(readyEvent, () => clearTimeout(dialTimer));
+          socket.once("error", () => clearTimeout(dialTimer));
+          socket.once("close", () => clearTimeout(dialTimer));
+        }
+      });
 
       httpReq.on("error", fail);
 
@@ -555,25 +606,36 @@ function writeChunkWithBackpressure(
 
 function incomingMessageToWebStream(
   res: http.IncomingMessage,
-  cleanup: () => void
+  cleanup: () => void,
+  endpoint: string
 ): ReadableStream<Uint8Array> {
   let cleaned = false;
+  let canceled = false;
   const done = (): void => {
     if (!cleaned) {
       cleaned = true;
       cleanup();
     }
   };
+  let onData: ((chunk: Buffer) => void) | undefined;
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      res.on("data", (chunk: Buffer) => {
-        controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-        if ((controller.desiredSize ?? 1) <= 0) {
+      onData = (chunk: Buffer): void => {
+        if (canceled || cleaned) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if ((controller.desiredSize ?? 1) <= 0) {
+            res.pause();
+          }
+        } catch {
+          // Stream was already canceled/closed.
           res.pause();
         }
-      });
+      };
+      res.on("data", onData);
       res.once("end", () => {
         done();
+        if (canceled) return;
         try {
           controller.close();
         } catch {
@@ -582,17 +644,28 @@ function incomingMessageToWebStream(
       });
       res.once("error", (err) => {
         done();
+        if (canceled) return;
         try {
-          controller.error(err);
+          controller.error(
+            new ConnectionError(
+              `coordinatordb: response stream error (${endpoint}): ${err.message}`,
+              { dialFailed: false, timedOut: false, endpoint, cause: err }
+            )
+          );
         } catch {
           // Already closed/errored.
         }
       });
       res.once("close", () => {
-        if (!cleaned && !res.complete) {
+        if (!cleaned && !canceled && !res.complete) {
           done();
           try {
-            controller.error(new Error("coordinatordb: response stream closed prematurely"));
+            controller.error(
+              new ConnectionError(
+                `coordinatordb: response stream closed prematurely (${endpoint})`,
+                { dialFailed: false, timedOut: false, endpoint }
+              )
+            );
           } catch {
             // Already closed/errored.
           }
@@ -600,9 +673,15 @@ function incomingMessageToWebStream(
       });
     },
     pull() {
-      res.resume();
+      if (!canceled && !cleaned) {
+        res.resume();
+      }
     },
     cancel() {
+      canceled = true;
+      if (onData) {
+        res.off("data", onData);
+      }
       res.destroy();
       done();
     },

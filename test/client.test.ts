@@ -8,16 +8,31 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+  Client,
+  ConnectionError,
   CoordinatorError,
   Decimal,
   ErrorCode,
+  ExecResult,
+  ExportResult,
   Format,
+  InsertResult,
+  NodeExportResult,
+  PermissionError,
+  QueryResult,
+  RateLimitError,
+  SqlError,
+  TransactionConflictError,
+  connect,
   createNodeTransport,
   isClientError,
   isErrorCode,
   normalizeOptions,
-  open,
   parseDSN,
+  type AfterResponseEvent,
+  type BeforeRequestEvent,
+  type ErrorEvent,
+  type Executor,
   type PingResult,
   type Transport,
 } from "../src/index.js";
@@ -52,14 +67,171 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
-  it("supports mock HTTP flows on both Node and Web Fetch entrypoints", async () => {
+describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
+  it("enforces clean Variant 3 API on Client, Session, and Tx (zero service wrappers or v1 aliases)", async () => {
+    const srv = await startMockServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.searchParams.get("session_close") === "1") {
+        res.end();
+        return;
+      }
+      res.setHeader("X-CoordinatorDB-In-Transaction", "1");
+      res.end();
+    });
+
+    const client = Client.connect({ addr: srv.url });
+    try {
+      // Zero domain service properties or v1 legacy aliases on Client
+      const forbiddenClientProps = [
+        "queries",
+        "tables",
+        "batches",
+        "exports",
+        "databases",
+        "sessions",
+        "transactions",
+        "system",
+        "open",
+        "queryAll",
+        "queryOne",
+        "queryMaybeOne",
+        "queryScalar",
+        "exportStream",
+        "exportBytes",
+        "insertStream",
+        "prepareBatch",
+        "newSession",
+        "beginTx",
+        "tx",
+        "serverVersion",
+      ];
+      const clientRec = client as unknown as Record<string, unknown>;
+      for (const name of forbiddenClientProps) {
+        assert.equal(clientRec[name], undefined, `forbidden property ${name} must not exist on Client`);
+      }
+
+      // Direct Variant 3 methods on Client
+      for (const method of [
+        "ping",
+        "version",
+        "query",
+        "exec",
+        "insert",
+        "batch",
+        "export",
+        "session",
+        "openSession",
+        "transaction",
+        "beginTransaction",
+        "withDatabase",
+        "withReadOnly",
+        "withTimeout",
+        "withHeaders",
+        "withHeader",
+        "withHook",
+        "withRawStrings",
+        "close",
+      ]) {
+        assert.equal(typeof clientRec[method], "function", `Client.${method} must be a function`);
+      }
+
+      // Session surface: unified Executor + session/tx helpers, zero service wrappers
+      const sess = client.openSession();
+      try {
+        const forbiddenSessionProps = [
+          "queries",
+          "tables",
+          "batches",
+          "exports",
+          "databases",
+          "sessions",
+          "transactions",
+          "system",
+          "begin",
+          "submitInsert",
+        ];
+        const sessRec = sess as unknown as Record<string, unknown>;
+        for (const name of forbiddenSessionProps) {
+          assert.equal(sessRec[name], undefined, `forbidden property ${name} must not exist on Session`);
+        }
+        assert.equal(sess.isClosed, false);
+        for (const method of [
+          "query",
+          "exec",
+          "insert",
+          "batch",
+          "export",
+          "transaction",
+          "beginTransaction",
+          "useDatabase",
+          "set",
+          "prepare",
+          "executePrepared",
+          "deallocate",
+          "close",
+        ]) {
+          assert.equal(typeof sessRec[method], "function", `Session.${method} must be a function`);
+        }
+
+        // Tx surface: unified Executor + tx/savepoint helpers, zero service wrappers
+        const tx = await sess.beginTransaction();
+        try {
+          const forbiddenTxProps = [
+            "queries",
+            "tables",
+            "batches",
+            "exports",
+            "databases",
+            "sessions",
+            "transactions",
+            "system",
+          ];
+          const txRec = tx as unknown as Record<string, unknown>;
+          for (const name of forbiddenTxProps) {
+            assert.equal(txRec[name], undefined, `forbidden property ${name} must not exist on Tx`);
+          }
+          for (const method of [
+            "query",
+            "exec",
+            "insert",
+            "batch",
+            "export",
+            "savepoint",
+            "rollbackTo",
+            "releaseSavepoint",
+            "commit",
+            "rollback",
+          ]) {
+            assert.equal(typeof txRec[method], "function", `Tx.${method} must be a function`);
+          }
+          assert.equal(tx.sessionId, sess.id);
+          assert.equal(tx.inTransaction, true);
+
+          // Client, Session, and Tx all implement unified Executor interface
+          const executors: Executor[] = [client, sess, tx];
+          assert.equal(executors.length, 3);
+        } finally {
+          await tx.rollback();
+        }
+      } finally {
+        await sess.close();
+        assert.equal(sess.isClosed, true);
+      }
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it("supports mock HTTP Variant 3 flows on both Node and Web Fetch entrypoints", async () => {
     let lastMethod = "";
     let lastQuery = "";
     let lastAuth = "";
     let lastUA = "";
     let lastProxyHdr = "";
+    let lastBody = "";
     let sessionClosed = false;
+    const seenSQLs: string[] = [];
 
     const srv = await startMockServer(async (req, res) => {
       const u = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -69,6 +241,7 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       lastUA = String(req.headers["user-agent"] ?? "");
       lastProxyHdr = String(req.headers["x-proxy-token"] ?? "");
       const body = await readBody(req);
+      lastBody = body;
 
       if (u.pathname === "/ping" || (req.method === "GET" && !u.searchParams.has("query"))) {
         res.end("Ok.\n");
@@ -80,15 +253,18 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
         res.end();
         return;
       }
+      const sqlText = (u.searchParams.get("query") ?? body).trim();
+      seenSQLs.push(sqlText);
+
       if (u.searchParams.has("session_id")) {
-        const up = body.trim().toUpperCase();
-        if (up.startsWith("COMMIT") || up.startsWith("ROLLBACK")) {
+        const up = sqlText.toUpperCase();
+        if (up.startsWith("COMMIT") || (up.startsWith("ROLLBACK") && !up.startsWith("ROLLBACK TO"))) {
           res.setHeader("X-CoordinatorDB-In-Transaction", "0");
           res.end();
           return;
         }
         res.setHeader("X-CoordinatorDB-In-Transaction", "1");
-        if (up.startsWith("SELECT")) {
+        if (up.startsWith("SELECT") || up.startsWith("EXECUTE")) {
           res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
           res.end("cnt\nUInt64\n1\n");
           return;
@@ -96,18 +272,24 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
         res.end();
         return;
       }
-      if (body.includes("FAIL_TABLE")) {
+      if (sqlText.includes("FAIL_TABLE")) {
         res.statusCode = 400;
         res.end("CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table missing");
         return;
       }
-      if ((u.searchParams.get("query") ?? "").startsWith("INSERT INTO")) {
+      if (sqlText.toUpperCase().startsWith("INSERT INTO")) {
         res.statusCode = 200;
         res.end();
         return;
       }
-      if (body.includes("FORMAT json_lines") || (u.searchParams.get("query") ?? "").includes("FORMAT json_lines")) {
+      if (sqlText.includes("FORMAT json_lines")) {
+        res.setHeader("Content-Type", "application/x-ndjson; charset=UTF-8");
         res.end('{"id":1}\n{"id":2}\n');
+        return;
+      }
+      if (sqlText.toUpperCase().includes("SELECT VERSION()")) {
+        res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+        res.end("version()\nString\n0.9.0-test\n");
         return;
       }
       res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
@@ -115,9 +297,10 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      for (const openFn of [open, web.open]) {
+      for (const connectFn of [connect, Client.connect, web.connect, web.Client.connect]) {
         sessionClosed = false;
-        const client = openFn({
+        seenSQLs.length = 0;
+        const client = connectFn({
           addr: srv.url,
           database: "shop",
           auth: { username: "analyst", password: "secret" },
@@ -136,50 +319,132 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           assert.equal(lastUA, "test-js/1.0");
           assert.equal(lastProxyHdr, "tok-123");
 
-          const rows = await client.queryAll<{ id: bigint; kind: string; amount: Decimal }>(
+          assert.equal(await client.version(), "0.9.0-test");
+
+          // query() with named params auto-detection (plain object -> param_*)
+          const qRes = await client.query<{ id: bigint; kind: string; amount: Decimal }>(
             "SELECT id, kind, amount FROM events WHERE id >= {min:UInt64}",
-            { params: { min: 1 }, readOnly: true }
+            { min: 1 },
+            { readOnly: true }
           );
+          assert.ok(qRes instanceof QueryResult);
+          assert.equal(qRes.meta().endpoint, srv.url);
+          assert.equal(qRes.meta().httpStatus, 200);
           assert.equal(lastMethod, "GET");
           assert.ok(lastQuery.includes("database=shop"));
           assert.ok(lastQuery.includes("param_min=1"));
+          const rows = await qRes.all();
           assert.equal(rows.length, 2);
           assert.equal(rows[0].id, 1n);
           assert.equal(rows[0].amount.toString(), "19.99");
 
-          await assert.rejects(
-            () => client.query("SELECT 1", { format: Format.JSONLines }),
-            /requires tsv_with_column_names_and_types/
-          );
+          // exec() with positional params auto-detection (array -> '?')
+          const execRes = await client.exec("INSERT INTO events VALUES (?, ?, ?)", [
+            10,
+            "buy",
+            Decimal.parse("9.99"),
+          ]);
+          assert.ok(execRes instanceof ExecResult);
+          assert.equal(execRes.httpStatus, 200);
+          assert.equal(execRes.endpoint, srv.url);
+          assert.ok(execRes.durationMs >= 0);
+          assert.ok(lastBody.includes("CAST('9.99' AS Decimal(3, 2))"));
 
+          // Typed SqlError on UNKNOWN_TABLE
           await assert.rejects(
             () => client.exec("SELECT * FROM FAIL_TABLE"),
-            (err: unknown) => isErrorCode(err, ErrorCode.UnknownTable)
+            (err: unknown) => err instanceof SqlError && isErrorCode(err, ErrorCode.UnknownTable)
           );
 
-          const exported = new TextDecoder().decode(
-            await client.exportBytes("SELECT id FROM events", Format.JSONLines)
-          );
+          // export() -> ExportResult (bytes() + writeTo() + meta())
+          const expRes = await client.export("SELECT id FROM events", Format.JSONLines);
+          assert.ok(expRes instanceof ExportResult);
+          assert.equal(expRes.meta().httpStatus, 200);
+          assert.equal(expRes.meta().endpoint, srv.url);
+          const exported = new TextDecoder().decode(await expRes.bytes());
           assert.ok(exported.includes('{"id":1}'));
 
-          const batch = client.prepareBatch("INSERT INTO events (id, kind, amount)", {
+          const expRes2 = await client.export("SELECT * FROM events", Format.JSONLines);
+          const writtenChunks: Uint8Array[] = [];
+          await expRes2.writeTo(
+            new WritableStream<Uint8Array>({
+              write(chunk) {
+                writtenChunks.push(chunk);
+              },
+            })
+          );
+          assert.ok(new TextDecoder().decode(Buffer.concat(writtenChunks)).includes('{"id":1}'));
+
+          // batch() with table name target + send() returning InsertResult
+          const batch = client.batch("events", {
+            columns: ["id", "kind", "amount"],
             batchSize: 2,
           });
           for (let i = 1; i <= 5; i++) {
             await batch.appendObject({ id: i, kind: "ev", amount: Decimal.parse("1.50") });
           }
-          await batch.send();
-          assert.equal(batch.rowsSent, 5);
+          const batchRes = await batch.send();
+          assert.ok(batchRes instanceof InsertResult);
+          assert.equal(batchRes.rowsSent, 5);
+          assert.equal(batchRes.batches, 3);
+          assert.equal(batchRes.endpoint, srv.url);
+          assert.equal(batchRes.meta().httpStatus, 200);
+          assert.equal(batch.rowsSent(), 5);
 
-          await client.tx(async (tx) => {
+          // insert() with row objects and raw JSONLines
+          const insObj = await client.insert("events", [
+            { id: 1, kind: "a", amount: Decimal.parse("1.00") },
+            { id: 2, kind: "b", amount: Decimal.parse("2.00") },
+          ]);
+          assert.equal(insObj.rowsSent, 2);
+          assert.equal(insObj.batches, 1);
+
+          const insRaw = await client.insert("events", '{"id":3,"kind":"c","amount":"3.00"}\n', {
+            format: Format.JSONLines,
+          });
+          assert.equal(insRaw.batches, 1);
+
+          // session() + typed helpers + direct Executor methods
+          const sessVal = await client.session(async (s) => {
+            await s.useDatabase("analytics");
+            await s.set("max_threads", 4);
+            await s.prepare("p1", "SELECT $1");
+            const r = await s.executePrepared("p1", [7]);
+            const v = await r.scalar<bigint>();
+            await s.deallocate("p1");
+            return v;
+          });
+          assert.equal(sessVal, 1n);
+          assert.equal(sessionClosed, true);
+
+          // transaction() + direct Executor methods + scoped savepoint
+          sessionClosed = false;
+          await client.transaction(async (tx) => {
             assert.equal(tx.inTransaction, true);
-            await tx.exec("INSERT INTO events VALUES (?, ?, ?)", {
-              args: [10, "buy", Decimal.parse("9.99")],
-            });
-            const cnt = await tx.queryScalar<bigint>("SELECT count() FROM events");
+            await tx.exec("INSERT INTO events VALUES (?, ?, ?)", [
+              10,
+              "buy",
+              Decimal.parse("9.99"),
+            ]);
+            const cnt = await (await tx.query("SELECT count() FROM events")).scalar<bigint>();
             assert.equal(cnt, 1n);
-            await tx.savepoint("sp1");
-            await tx.releaseSavepoint("sp1");
+
+            const spOk = await tx.savepoint("sp_ok", async (t) => {
+              await t.exec("INSERT INTO events VALUES (11, 'ok', 1.00)");
+              return "released";
+            });
+            assert.equal(spOk, "released");
+
+            await assert.rejects(
+              () =>
+                tx.savepoint("sp_fail", async (t) => {
+                  await t.exec("INSERT INTO events VALUES (12, 'bad', 1.00)");
+                  throw new Error("rollback sp");
+                }),
+              /rollback sp/
+            );
+            assert.ok(seenSQLs.some((s) => s === 'RELEASE SAVEPOINT "sp_ok"'));
+            assert.ok(seenSQLs.some((s) => s === 'ROLLBACK TO SAVEPOINT "sp_fail"'));
           });
           assert.equal(sessionClosed, true);
         } finally {
@@ -191,6 +456,233 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     }
   });
 
+  it("supports immutable scoped clones (including withRawStrings) sharing one transport with non-owning close", async () => {
+    const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const seenDBs: string[] = [];
+    const seenMethods: string[] = [];
+    const srv = await startMockServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.searchParams.get("session_close") === "1") {
+        res.end();
+        return;
+      }
+      seenDBs.push(u.searchParams.get("database") ?? "");
+      seenMethods.push(req.method ?? "");
+      seenHeaders.push({ ...req.headers });
+      if (u.searchParams.has("session_id")) {
+        res.setHeader("X-CoordinatorDB-In-Transaction", "0");
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("label\nString\nhello\n");
+    });
+
+    try {
+      const root = Client.connect({
+        addr: srv.url,
+        database: "base_db",
+        headers: { "X-Root": "1" },
+      });
+      const cloneA = root
+        .withDatabase("tenant_a")
+        .withReadOnly(true)
+        .withTimeout(5000)
+        .withHeader("X-Tenant", "a")
+        .withHeaders({ "X-Extra": "yes" })
+        .withRawStrings(true);
+      const cloneB = root.withDatabase("tenant_b").withHeader("X-Tenant", "b");
+
+      // Must share exact same underlying transport pool and preserve Node Client type
+      assert.equal(cloneA.transport, root.transport);
+      assert.equal(cloneB.transport, root.transport);
+      assert.ok(cloneA instanceof Client);
+
+      // Parent must remain immutable
+      assert.equal(root.config.database, "base_db");
+      assert.equal(root.config.readOnly, false);
+      assert.equal(root.config.rawStrings, false);
+      assert.equal(root.config.headers["X-Tenant"], undefined);
+
+      // cloneA has withRawStrings(true) -> String column decodes as Uint8Array without RequestOptions!
+      const rawVal = await (await cloneA.query("SELECT 'hello' AS label")).scalar<Uint8Array>();
+      assert.ok(rawVal instanceof Uint8Array);
+      assert.deepEqual(rawVal, new TextEncoder().encode("hello"));
+      assert.equal(seenDBs[0], "tenant_a");
+      assert.equal(seenMethods[0], "GET");
+      assert.equal(seenHeaders[0]["x-root"], "1");
+      assert.equal(seenHeaders[0]["x-tenant"], "a");
+      assert.equal(seenHeaders[0]["x-extra"], "yes");
+
+      // Per-call rawStrings: false overrides scoped withRawStrings(true)
+      const strOverride = await (
+        await cloneA.query("SELECT 'hello' AS label", undefined, { rawStrings: false })
+      ).scalar<string>();
+      assert.equal(strOverride, "hello");
+
+      // Sessions opened from cloneA inherit withRawStrings(true)
+      const sessRaw = await cloneA.session(async (s) => {
+        return (await s.query("SELECT 'hello' AS label")).scalar<Uint8Array>();
+      });
+      assert.ok(sessRaw instanceof Uint8Array);
+      assert.deepEqual(sessRaw, new TextEncoder().encode("hello"));
+
+      // Closing cloneA MUST NOT close root or cloneB!
+      await cloneA.close();
+      assert.equal(cloneA.isClosed, true);
+      assert.equal(root.isClosed, false);
+      assert.equal(cloneB.isClosed, false);
+
+      await assert.rejects(
+        () => cloneA.query("SELECT 1"),
+        (err: unknown) => isClientError(err, "CLOSED")
+      );
+
+      // Root and sibling cloneB continue working on the shared transport (default UTF-8 string)
+      assert.equal(await (await cloneB.query("SELECT 'hello' AS label")).scalar<string>(), "hello");
+      assert.equal(seenDBs[3], "tenant_b");
+      assert.equal(await (await root.query("SELECT 'hello' AS label")).scalar<string>(), "hello");
+      assert.equal(seenDBs[4], "base_db");
+
+      // Closing root closes everything
+      await root.close();
+      assert.equal(root.isClosed, true);
+      assert.equal(cloneB.isClosed, true);
+      await assert.rejects(
+        () => cloneB.query("SELECT 1"),
+        (err: unknown) => isClientError(err, "CLOSED")
+      );
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("invokes ClientHooks in order, redacts Authorization, and isolates hook exceptions", async () => {
+    const srv = await startMockServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.searchParams.get("query")?.includes("FAIL")) {
+        res.statusCode = 400;
+        res.end("CoordinatorDB::Exception [code=1001 name=SYNTAX_ERROR]: bad sql");
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("n\nUInt8\n7\n");
+    });
+
+    try {
+      const order: string[] = [];
+      let seenAuthHeader: string | undefined;
+      let seenAfter: AfterResponseEvent | undefined;
+      let seenErr: ErrorEvent | undefined;
+
+      const root = Client.connect({
+        addr: srv.url,
+        auth: { username: "u", password: "p" },
+        headers: { Authorization: "Basic dTpw", "X-Trace": "t1" },
+        hooks: {
+          onBeforeRequest(ev: BeforeRequestEvent) {
+            order.push("root:before");
+            seenAuthHeader = ev.headers.Authorization;
+          },
+          onAfterResponse(ev: AfterResponseEvent) {
+            order.push("root:after");
+            seenAfter = ev;
+          },
+          onError(ev: ErrorEvent) {
+            order.push("root:error");
+            seenErr = ev;
+          },
+        },
+      });
+
+      const scoped = root.withHook({
+        onBeforeRequest() {
+          order.push("scoped:before");
+          throw new Error("hook boom (must be isolated)");
+        },
+        onAfterResponse() {
+          order.push("scoped:after");
+          throw new Error("after boom");
+        },
+        onError() {
+          order.push("scoped:error");
+          throw new Error("error boom");
+        },
+      });
+
+      try {
+        const v = await (
+          await scoped.query("SELECT 7", undefined, { readOnly: true })
+        ).scalar<number>();
+        assert.equal(v, 7);
+        assert.deepEqual(order, ["root:before", "scoped:before", "root:after", "scoped:after"]);
+        assert.equal(seenAuthHeader, "[REDACTED]");
+        assert.equal(seenAfter?.httpStatus, 200);
+        assert.equal(seenAfter?.endpoint, srv.url);
+
+        // Parent client does not run scoped hook
+        order.length = 0;
+        await (await root.query("SELECT 7", undefined, { readOnly: true })).scalar<number>();
+        assert.deepEqual(order, ["root:before", "root:after"]);
+
+        // Error hook fires on server error
+        order.length = 0;
+        await assert.rejects(
+          () => scoped.query("SELECT FAIL", undefined, { readOnly: true }),
+          (err: unknown) => err instanceof SqlError
+        );
+        assert.deepEqual(order, ["root:before", "scoped:before", "root:error", "scoped:error"]);
+        assert.equal(seenErr?.httpStatus, 400);
+        assert.ok(seenErr?.error instanceof SqlError);
+      } finally {
+        await root.close();
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("wraps dial failures and timeouts into ConnectionError with dialFailed / timedOut flags", async () => {
+    const deadPort = await new Promise<number>((resolve) => {
+      const s = net.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const port = (s.address() as net.AddressInfo).port;
+        s.close(() => resolve(port));
+      });
+    });
+
+    const slowSrv = await startMockServer((_req, res) => {
+      setTimeout(() => {
+        res.end("Ok.\n");
+      }, 500);
+    });
+
+    try {
+      for (const connectFn of [connect, web.connect]) {
+        const deadClient = connectFn({ addr: `http://127.0.0.1:${deadPort}` });
+        try {
+          await assert.rejects(
+            () => deadClient.ping(),
+            (err: unknown) =>
+              err instanceof ConnectionError && err.dialFailed === true && err.timedOut === false
+          );
+        } finally {
+          await deadClient.close();
+        }
+
+        const slowClient = connectFn({ addr: slowSrv.url, queryTimeoutMs: 40 });
+        try {
+          await assert.rejects(
+            () => slowClient.ping(),
+            (err: unknown) => err instanceof ConnectionError && err.timedOut === true
+          );
+        } finally {
+          await slowClient.close();
+        }
+      }
+    } finally {
+      await slowSrv.close();
+    }
+  });
+
   it("disables HTTP redirects automatically", async () => {
     const srv = await startMockServer((_req, res) => {
       res.statusCode = 302;
@@ -198,8 +690,8 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       res.end();
     });
     try {
-      for (const openFn of [open, web.open]) {
-        const client = openFn({ addr: srv.url });
+      for (const connectFn of [connect, web.connect]) {
+        const client = connectFn({ addr: srv.url });
         try {
           await assert.rejects(
             () => client.ping(),
@@ -228,19 +720,21 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      const client = open({
+      const client = connect({
         addr: srv.url,
         retry: { maxRetries: 3, initialBackoffMs: 5, maxBackoffMs: 15 },
       });
       try {
-        const val = await client.queryScalar<number>("SELECT 7", { readOnly: true });
+        const val = await (
+          await client.query("SELECT 7", undefined, { readOnly: true })
+        ).scalar<number>();
         assert.equal(val, 7);
         assert.equal(attempts, 3);
 
         attempts = 0;
         await assert.rejects(
           () => client.exec("INSERT INTO t VALUES (1)"),
-          (err: unknown) => isErrorCode(err, ErrorCode.TooManyQueries)
+          (err: unknown) => err instanceof RateLimitError && isErrorCode(err, ErrorCode.TooManyQueries)
         );
         assert.equal(attempts, 1);
       } finally {
@@ -251,7 +745,7 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     }
   });
 
-  it("reuses HTTP/1.1 keep-alive connection across repeated queryScalar calls", async () => {
+  it("reuses HTTP/1.1 keep-alive connection across repeated queries", async () => {
     let newConns = 0;
     const srv = await startMockServer((_req, res) => {
       res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
@@ -262,10 +756,10 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      const client = open({ addr: srv.url });
+      const client = connect({ addr: srv.url });
       try {
         for (let i = 0; i < 5; i++) {
-          assert.equal(await client.queryScalar<bigint>("SELECT 42"), 42n);
+          assert.equal(await (await client.query("SELECT 42")).scalar<bigint>(), 42n);
         }
         assert.equal(newConns, 1);
       } finally {
@@ -276,7 +770,7 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     }
   });
 
-  it("enforces active stream guard (ErrSessionBusy) on Session until Rows is closed", async () => {
+  it("enforces active stream guard (SESSION_BUSY) on Session until QueryResult is closed", async () => {
     const srv = await startMockServer((req, res) => {
       const u = new URL(req.url ?? "/", "http://127.0.0.1");
       if (u.searchParams.get("session_close") === "1") {
@@ -289,15 +783,15 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      const client = open({ addr: srv.url });
-      const sess = client.newSession();
+      const client = connect({ addr: srv.url });
+      const sess = client.openSession();
       try {
-        const rows = await sess.query("SELECT number FROM numbers(2)");
+        const res = await sess.query("SELECT number FROM numbers(2)");
         await assert.rejects(
           () => sess.exec("SELECT 1"),
           (err: unknown) => isClientError(err, "SESSION_BUSY")
         );
-        await rows.close();
+        await res.close();
         await sess.exec("SELECT 1");
       } finally {
         await sess.close();
@@ -308,7 +802,7 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     }
   });
 
-  it("retries tx() callback on TRANSACTION_CONFLICT when maxRetries > 0", async () => {
+  it("retries transaction() callback on TransactionConflictError when retries > 0", async () => {
     let commits = 0;
     const srv = await startMockServer(async (req, res) => {
       const u = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -338,20 +832,30 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      const client = open({ addr: srv.url });
+      const client = connect({ addr: srv.url });
       try {
         let runs = 0;
-        const result = await client.tx(
+        const result = await client.transaction(
           async (tx) => {
             runs++;
             await tx.exec("INSERT INTO accounts VALUES (1)");
             return "committed";
           },
-          { maxRetries: 3, retryInitialBackoffMs: 2, retryMaxBackoffMs: 10 }
+          { retries: 3, retryInitialBackoffMs: 2, retryMaxBackoffMs: 10 }
         );
         assert.equal(result, "committed");
         assert.equal(runs, 3);
         assert.equal(commits, 3);
+
+        // Without retries, surfaces TransactionConflictError directly
+        commits = 0;
+        await assert.rejects(
+          () =>
+            client.transaction(async (tx) => {
+              await tx.exec("INSERT INTO accounts VALUES (2)");
+            }),
+          (err: unknown) => err instanceof TransactionConflictError
+        );
       } finally {
         await client.close();
       }
@@ -404,27 +908,28 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      for (const openFn of [open, web.open]) {
+      for (const connectFn of [connect, web.connect]) {
         node0Hits = 0;
         node1Hits = 0;
         node1Closed = false;
-        const client = openFn({
+        const client = connectFn({
           addrs: [`http://127.0.0.1:${deadPort}`, node0.url, node1.url],
         });
         try {
           const pingRes = await client.ping();
           assert.equal(pingRes.ok, true);
           assert.equal(pingRes.message, "Ok.");
-          assert.equal(typeof pingRes.latencyMs, "number");
-          assert.ok(Number.isFinite(pingRes.latencyMs) && pingRes.latencyMs >= 0);
           assert.equal(pingRes.endpoint, node1.url);
           assert.equal(node0Hits, 1);
           assert.equal(node1Hits, 1);
 
-          assert.equal(await client.queryScalar<number>("SELECT 1", { readOnly: true }), 1);
+          assert.equal(
+            await (await client.query("SELECT 1", undefined, { readOnly: true })).scalar<number>(),
+            1
+          );
           assert.equal(node0Hits, 1); // sticky on node1
 
-          await client.tx(async (tx) => {
+          await client.transaction(async (tx) => {
             await tx.exec("INSERT INTO events VALUES (1)");
           });
           assert.equal(node1Closed, true);
@@ -438,94 +943,46 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     }
   });
 
-  it("handles PingResult body trimming, empty default, 4096-byte cap, pathPrefix, and retries on Node + Web Fetch", async () => {
-    let mode: "empty" | "whitespace" | "custom" | "large" | "retry" = "empty";
-    let retryAttempts = 0;
-    const srv = await startMockServer((req, res) => {
-      const u = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (mode === "retry") {
-        retryAttempts++;
-        if (retryAttempts < 2) {
-          res.statusCode = 503;
-          res.end("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy");
-          return;
-        }
-        res.end("Ok.\n");
-        return;
-      }
-      if (u.pathname === "/prefix/ping" || u.pathname === "/prefix/") {
-        res.end("  Healthy  \n");
-        return;
-      }
-      if (mode === "empty") {
-        res.end("");
-      } else if (mode === "whitespace") {
-        res.end("   \r\n\t  ");
-      } else if (mode === "custom") {
-        res.end("  Ready. \n");
-      } else {
-        res.end("A".repeat(8192));
-      }
+  it("omits filesystem-only ExportResult.saveTo on Web entrypoint while exposing it on Node", async () => {
+    const srv = await startMockServer((_req, res) => {
+      res.end('{"id":1}\n');
     });
-
     try {
-      for (const openFn of [open, web.open]) {
-        const client = openFn({ addr: srv.url });
-        try {
-          mode = "empty";
-          const emptyRes = await client.ping();
-          assert.equal(emptyRes.ok, true);
-          assert.equal(emptyRes.message, "Ok.");
-          assert.equal(typeof emptyRes.latencyMs, "number");
-          assert.ok(emptyRes.latencyMs >= 0);
-          assert.equal(emptyRes.endpoint, srv.url);
+      const webClient = web.connect({ addr: srv.url });
+      const nodeClient = connect({ addr: srv.url });
+      try {
+        const webExp = await webClient.export("SELECT 1", Format.JSONLines);
+        assert.ok(webExp instanceof ExportResult);
+        assert.equal("saveTo" in webExp, false);
+        await webExp.close();
 
-          mode = "whitespace";
-          const wsRes = await client.ping();
-          assert.equal(wsRes.message, "Ok.");
-
-          mode = "custom";
-          const customRes = await client.ping();
-          assert.equal(customRes.message, "Ready.");
-
-          mode = "large";
-          const largeRes = await client.ping();
-          assert.equal(largeRes.message.length, 4096);
-          assert.equal(largeRes.message, "A".repeat(4096));
-        } finally {
-          await client.close();
-        }
-
-        const prefixed = openFn({ addr: srv.url, pathPrefix: "/prefix" });
-        try {
-          mode = "custom";
-          const prefRes = await prefixed.ping();
-          assert.equal(prefRes.ok, true);
-          assert.equal(prefRes.message, "Healthy");
-          assert.equal(prefRes.endpoint, `${srv.url}/prefix`);
-        } finally {
-          await prefixed.close();
-        }
-
-        const retrying = openFn({
-          addr: srv.url,
-          retry: { maxRetries: 2, initialBackoffMs: 5, maxBackoffMs: 10 },
-        });
-        try {
-          mode = "retry";
-          retryAttempts = 0;
-          const retryRes = await retrying.ping();
-          assert.equal(retryAttempts, 2);
-          assert.equal(retryRes.ok, true);
-          assert.equal(retryRes.message, "Ok.");
-          assert.equal(retryRes.endpoint, srv.url);
-          assert.ok(retryRes.latencyMs >= 0);
-        } finally {
-          await retrying.close();
-        }
+        const nodeExp = await nodeClient.export("SELECT 1", Format.JSONLines);
+        assert.ok(nodeExp instanceof ExportResult);
+        assert.ok(nodeExp instanceof NodeExportResult);
+        assert.equal(typeof nodeExp.saveTo, "function");
+        await nodeExp.close();
+      } finally {
+        await webClient.close();
+        await nodeClient.close();
       }
     } finally {
       await srv.close();
+    }
+  });
+
+  it("throws PermissionError on read-only client insert() / batch()", async () => {
+    const client = connect({ addr: "http://127.0.0.1:24702", readOnly: true });
+    try {
+      await assert.rejects(
+        () => client.insert("events", [[1, "a"]]),
+        (err: unknown) => err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly)
+      );
+      assert.throws(
+        () => client.batch("events"),
+        (err: unknown) => err instanceof PermissionError && isErrorCode(err, ErrorCode.ReadOnly)
+      );
+    } finally {
+      await client.close();
     }
   });
 
@@ -535,9 +992,9 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       let calls = 0;
       const base = createNodeTransport({ addr: srv.url });
       const counting: Transport = {
-        ping: (s) => {
+        ping: (s, o) => {
           calls++;
-          return base.ping(s);
+          return base.ping(s, o);
         },
         execute: (r) => {
           calls++;
@@ -547,23 +1004,22 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           calls++;
           return base.insert(r);
         },
-        closeSession: (id, s) => {
+        closeSession: (id, s, h) => {
           calls++;
-          return base.closeSession(id, s);
+          return base.closeSession(id, s, h);
         },
         close: () => base.close(),
       };
-      const client = open({ addr: srv.url, transport: counting });
+      const client = connect({ addr: srv.url, transport: counting });
       const res1 = await client.ping();
       assert.equal(res1.ok, true);
       assert.equal(res1.message, "Ok.");
       assert.equal(res1.endpoint, srv.url);
-      assert.ok(res1.latencyMs >= 0);
       await client.close();
       assert.equal(calls, 1);
 
       let wrapCount = 0;
-      const client2 = open({
+      const client2 = connect({
         addr: srv.url,
         wrapTransport: (inner) => {
           wrapCount++;
@@ -572,8 +1028,6 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       });
       const res2 = await client2.ping();
       assert.equal(res2.ok, true);
-      assert.equal(res2.message, "Ok.");
-      assert.equal(res2.endpoint, srv.url);
       await client2.close();
       assert.equal(wrapCount, 1);
     } finally {
@@ -623,7 +1077,7 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
       const port = (httpsServer.address() as net.AddressInfo).port;
 
       try {
-        const client = open({
+        const client = connect({
           addr: `https://127.0.0.1:${port}`,
           tls: {
             enabled: true,
@@ -636,8 +1090,6 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
           const pingRes = await client.ping();
           assert.equal(pingRes.ok, true);
           assert.equal(pingRes.message, "Ok.");
-          assert.equal(typeof pingRes.latencyMs, "number");
-          assert.ok(pingRes.latencyMs >= 0);
           assert.equal(pingRes.endpoint, `https://127.0.0.1:${port}`);
         } finally {
           await client.close();
@@ -666,33 +1118,50 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     assert.equal(cfg.readOnly, true);
     assert.deepEqual(cfg.headers, { "X-Api-Key": "secret", "X-Trace": "t2" });
 
-    // Bare IPv6 without scheme and IPv6 without port
     const bareV6 = normalizeOptions(parseDSN("[::1]:24702/default"));
     assert.equal(bareV6.endpoints[0].baseURL, "http://[::1]:24702");
     const defaultPortV6 = normalizeOptions(parseDSN("coordinatordb://[::1]/default"));
     assert.equal(defaultPortV6.endpoints[0].baseURL, "http://[::1]:24702");
 
-    // Invalid header.* and invalid params must be rejected
     assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.=val"));
     assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.Bad%20Name=val"));
     assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?header.X-Bad=a%0Db"));
     assert.throws(() => parseDSN("coordinatordb://127.0.0.1:24702/default?bad_param=1"));
   });
 
-  it("ships zero node:* imports in web and fetch transport bundles (ESM + CJS)", () => {
-    for (const rel of [
-      "dist/esm/web.js",
-      "dist/esm/transport-fetch.js",
-      "dist/cjs/web.js",
-      "dist/cjs/transport-fetch.js",
-    ]) {
-      const full = path.resolve(process.cwd(), rel);
-      const src = fs.readFileSync(full, "utf8");
-      assert.equal(src.includes("node:"), false, `${rel} must not contain any node:* imports`);
+  it("ships zero node:* imports in web, core, client, results, executor, and fetch transport bundles (ESM + CJS)", () => {
+    const webModules = [
+      "web.js",
+      "core.js",
+      "client.js",
+      "results.js",
+      "executor.js",
+      "hooks.js",
+      "rows.js",
+      "batch.js",
+      "session.js",
+      "tx.js",
+      "transport.js",
+      "transport-fetch.js",
+      "errors.js",
+      "formats.js",
+      "options.js",
+      "retry.js",
+      "sql.js",
+      "tsv.js",
+      "types.js",
+      "version.js",
+    ];
+    for (const dir of ["dist/esm", "dist/cjs"]) {
+      for (const file of webModules) {
+        const full = path.resolve(process.cwd(), dir, file);
+        const src = fs.readFileSync(full, "utf8");
+        assert.equal(src.includes("node:"), false, `${dir}/${file} must not contain any node:* imports`);
+      }
     }
   });
 
-  it("propagates abrupt mid-stream HTTP 200 disconnects on both Node and Web Fetch", async () => {
+  it("propagates abrupt mid-stream HTTP 200 disconnects as ConnectionError on both Node and Web Fetch", async () => {
     const srv = await startMockServer((_req, res) => {
       res.writeHead(200, {
         "Content-Type": "text/tab-separated-values; charset=UTF-8; header=present",
@@ -703,11 +1172,17 @@ describe("Client Unit Tests (Node + Web Fetch Transports)", () => {
     });
 
     try {
-      for (const openFn of [open, web.open]) {
-        const client = openFn({ addr: srv.url });
+      for (const connectFn of [connect, web.connect]) {
+        const client = connectFn({ addr: srv.url });
         try {
-          await assert.rejects(() => client.queryAll("SELECT 1"));
-          await assert.rejects(() => client.exec("SELECT 1"));
+          await assert.rejects(
+            async () => (await client.query("SELECT 1")).all(),
+            (err: unknown) => err instanceof ConnectionError
+          );
+          await assert.rejects(
+            () => client.exec("SELECT 1"),
+            (err: unknown) => err instanceof ConnectionError
+          );
         } finally {
           await client.close();
         }

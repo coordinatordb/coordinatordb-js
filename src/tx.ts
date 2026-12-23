@@ -1,37 +1,49 @@
 import type { Batch } from "./batch.js";
 import {
-  CoordinatorError,
   ErrorCode,
+  PermissionError,
+  TransactionConflictError,
   createClosedError,
   createInvalidConfigError,
   isErrorCode,
 } from "./errors.js";
+import type {
+  Executor,
+  InsertData,
+  InsertOptions,
+  QueryParams,
+  RequestOptions,
+} from "./executor.js";
 import type { FormatName } from "./formats.js";
-import type { BatchOptions, QueryOptions, TxOptions } from "./options.js";
+import type { BatchOptions, TxOptions } from "./options.js";
+import type { ExecResult, ExportResult, InsertResult } from "./results.js";
 import { sleepBackoff } from "./retry.js";
-import type { Rows } from "./rows.js";
+import type { QueryResult } from "./rows.js";
 import type { Session } from "./session.js";
 import { quoteIdentifier, stripTrailingSemicolons } from "./sql.js";
-import type { InsertBodyInput } from "./transport.js";
+import { mergeHeadersCaseInsensitive } from "./transport.js";
 
 /**
  * Interactive CoordinatorDB MVCC Snapshot Isolation transaction backed by a
- * stateful HTTP session. Supports read-your-own-writes, streaming batch inserts,
- * savepoints, BEGIN READ ONLY, and Symbol.asyncDispose auto-rollback.
+ * stateful HTTP session.
+ *
+ * Implements the unified 5-method Executor interface (`query`, `exec`, `insert`,
+ * `batch`, `export`) plus transaction controls (`savepoint`, `rollbackTo`,
+ * `releaseSavepoint`, `commit`, `rollback`) and `Symbol.asyncDispose` auto-rollback.
  */
-export class Tx {
-  private readonly session: Session;
+export class Tx<TExport extends ExportResult = ExportResult> implements Executor<TExport> {
+  private readonly session: Session<TExport>;
   private readonly ownsSession: boolean;
   private readonly readOnly: boolean;
-  private readonly timeoutMs: number;
+  private readonly timeoutMs?: number;
   private readonly headers?: Readonly<Record<string, string>>;
   private done = false;
 
   constructor(
-    session: Session,
+    session: Session<TExport>,
     ownsSession: boolean,
     readOnly: boolean,
-    timeoutMs: number,
+    timeoutMs?: number,
     headers?: Readonly<Record<string, string>>
   ) {
     this.session = session;
@@ -51,92 +63,58 @@ export class Tx {
     return !this.done && this.session.inTransaction;
   }
 
-  /** Executes a SQL statement immediately inside the transaction. */
-  async exec(sql: string, opts: QueryOptions = {}): Promise<void> {
+  /** Executes a result-producing SQL query inside this transaction. */
+  async query<T = Record<string, unknown>>(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<T>> {
+    this.assertOpen();
+    return this.session.query<T>(sql, params, this.mergeReqOpts(options, false));
+  }
+
+  /** Executes a DDL/DML/control statement inside this transaction. */
+  async exec(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<ExecResult> {
     this.assertOpen();
     if (!stripTrailingSemicolons(sql).trim()) {
       throw new Error("coordinatordb: empty statement in transaction");
     }
-    await this.session.exec(sql, this.mergeQueryOpts(opts, false));
+    return this.session.exec(sql, params, this.mergeReqOpts(options, false));
   }
 
-  /** Executes a SQL query immediately inside the transaction (sees uncommitted writes). */
-  async query<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<Rows<T>> {
-    this.assertOpen();
-    return this.session.query<T>(sql, this.mergeQueryOpts(opts, false));
-  }
-
-  /** Executes a query inside the transaction and returns all rows as an array. */
-  async queryAll<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T[]> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.toArray();
-  }
-
-  /** Executes a query inside the transaction expecting exactly one row. */
-  async queryOne<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.one();
-  }
-
-  /** Executes a query inside the transaction expecting zero or one row. */
-  async queryMaybeOne<T = Record<string, unknown>>(
-    sql: string,
-    opts: QueryOptions = {}
-  ): Promise<T | null> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.maybeOne();
-  }
-
-  /** Executes a single-column single-row scalar query inside the transaction. */
-  async queryScalar<S = unknown>(sql: string, opts: QueryOptions = {}): Promise<S> {
-    const rows = await this.query(sql, opts);
-    return rows.scalar<S>();
-  }
-
-  /** Exports query results inside this transaction in any of the 22 CoordinatorDB formats. */
-  async exportStream(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<ReadableStream<Uint8Array>> {
-    this.assertOpen();
-    return this.session.exportStream(sql, format, this.mergeQueryOpts(opts, false));
-  }
-
-  /** Exports query results inside this transaction and collects the bytes into a Uint8Array. */
-  async exportBytes(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<Uint8Array> {
-    this.assertOpen();
-    return this.session.exportBytes(sql, format, this.mergeQueryOpts(opts, false));
-  }
-
-  /** Streams pre-formatted rows (JSONLines, Parquet, CSV, etc.) into CoordinatorDB inside this transaction. */
-  async insertStream(
-    insertSQL: string,
-    format: FormatName,
-    body: InsertBodyInput,
-    opts: QueryOptions = {}
-  ): Promise<void> {
+  /** Inserts row arrays/iterables or raw formatted bytes/streams inside this transaction. */
+  async insert(
+    table: string,
+    data: InsertData,
+    options: InsertOptions = {}
+  ): Promise<InsertResult> {
     this.assertOpen();
     if (this.readOnly) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot execute INSERT inside a read-only transaction",
         httpStatus: 403,
       });
     }
-    await this.session.insertStream(insertSQL, format, body, this.mergeQueryOpts(opts, true));
+    const merged: InsertOptions = {
+      ...options,
+      timeoutMs: options.timeoutMs !== undefined ? options.timeoutMs : this.timeoutMs,
+      headers: mergeHeadersCaseInsensitive(this.headers, options.headers),
+      readOnly: false,
+    };
+    return this.session.insert(table, data, merged);
   }
 
-  /** Starts a streaming batch INSERT participating in this transaction. */
-  prepareBatch(insertSQL: string, opts: BatchOptions = {}): Batch {
+  /** Opens an O(1)-memory streaming Batch inside this transaction. */
+  batch(target: string, opts: BatchOptions = {}): Batch {
     this.assertOpen();
     if (this.readOnly) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot prepare batch INSERT inside a read-only transaction",
@@ -145,17 +123,63 @@ export class Tx {
     }
     const merged: BatchOptions = {
       ...opts,
-      timeoutMs: opts.timeoutMs ?? this.timeoutMs,
-      headers: this.headers ? { ...this.headers, ...opts.headers } : opts.headers,
+      timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : this.timeoutMs,
+      headers: mergeHeadersCaseInsensitive(this.headers, opts.headers),
     };
-    return this.session.prepareBatch(insertSQL, merged);
+    return this.session.batch(target, merged);
   }
 
-  /** Creates a named savepoint ("SAVEPOINT <name>"). */
-  async savepoint(name: string, signal?: AbortSignal): Promise<void> {
+  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats inside this transaction. */
+  async export(
+    sql: string,
+    format: FormatName,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<TExport> {
+    this.assertOpen();
+    return this.session.export(sql, format, params, this.mergeReqOpts(options, false));
+  }
+
+  /**
+   * Creates a named savepoint ("SAVEPOINT <name>").
+   * - Callback form: runs fn(tx), releases on success, rolls back to savepoint on error and rethrows.
+   * - Manual form (fn omitted): creates the savepoint for manual rollbackTo() / releaseSavepoint().
+   */
+  savepoint(name: string, signal?: AbortSignal): Promise<void>;
+  savepoint<R>(
+    name: string,
+    fn: (tx: Tx<TExport>) => Promise<R>,
+    signal?: AbortSignal
+  ): Promise<R>;
+  async savepoint<R = void>(
+    name: string,
+    fnOrSignal?: ((tx: Tx<TExport>) => Promise<R>) | AbortSignal,
+    signal?: AbortSignal
+  ): Promise<R | void> {
     this.assertOpen();
     assertSavepointName(name);
-    await this.session.exec(`SAVEPOINT ${quoteIdentifier(name)}`, this.mergeQueryOpts({ signal }, true));
+    if (typeof fnOrSignal === "function") {
+      await this.session.exec(
+        `SAVEPOINT ${quoteIdentifier(name)}`,
+        undefined,
+        this.mergeReqOpts({ signal }, true)
+      );
+      let result: R;
+      try {
+        result = await fnOrSignal(this);
+      } catch (err) {
+        await this.rollbackTo(name).catch(() => {});
+        throw err;
+      }
+      await this.releaseSavepoint(name, signal);
+      return result;
+    }
+
+    await this.session.exec(
+      `SAVEPOINT ${quoteIdentifier(name)}`,
+      undefined,
+      this.mergeReqOpts({ signal: fnOrSignal }, true)
+    );
   }
 
   /** Rolls back changes made after the named savepoint ("ROLLBACK TO SAVEPOINT <name>"). */
@@ -164,7 +188,8 @@ export class Tx {
     assertSavepointName(name);
     await this.session.exec(
       `ROLLBACK TO SAVEPOINT ${quoteIdentifier(name)}`,
-      this.mergeQueryOpts({ signal }, true)
+      undefined,
+      this.mergeReqOpts({ signal }, true)
     );
   }
 
@@ -174,7 +199,8 @@ export class Tx {
     assertSavepointName(name);
     await this.session.exec(
       `RELEASE SAVEPOINT ${quoteIdentifier(name)}`,
-      this.mergeQueryOpts({ signal }, true)
+      undefined,
+      this.mergeReqOpts({ signal }, true)
     );
   }
 
@@ -182,7 +208,7 @@ export class Tx {
   async commit(signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     try {
-      await this.session.exec("COMMIT", this.mergeQueryOpts({ signal }, true));
+      await this.session.exec("COMMIT", undefined, this.mergeReqOpts({ signal }, true));
       this.done = true;
     } finally {
       if (this.ownsSession) {
@@ -199,7 +225,7 @@ export class Tx {
     try {
       if (this.session.inTransaction) {
         try {
-          await this.session.exec("ROLLBACK", this.mergeQueryOpts({ signal }, true));
+          await this.session.exec("ROLLBACK", undefined, this.mergeReqOpts({ signal }, true));
         } catch (err) {
           if (!isErrorCode(err, ErrorCode.InvalidTransactionState)) {
             throw err;
@@ -223,11 +249,11 @@ export class Tx {
     }
   }
 
-  private mergeQueryOpts(opts: QueryOptions, forcePost: boolean): QueryOptions {
+  private mergeReqOpts(opts: RequestOptions = {}, forcePost: boolean): RequestOptions {
     return {
       ...opts,
-      timeoutMs: opts.timeoutMs ?? this.timeoutMs,
-      headers: this.headers ? { ...this.headers, ...opts.headers } : opts.headers,
+      timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : this.timeoutMs,
+      headers: mergeHeadersCaseInsensitive(this.headers, opts.headers),
       readOnly: forcePost ? false : opts.readOnly ?? (this.readOnly ? true : undefined),
     };
   }
@@ -250,19 +276,19 @@ export function validateTxIsolation(isolation?: string): void {
   );
 }
 
-export async function startTxOnSession(
-  session: Session,
+export async function startTxOnSession<TExport extends ExportResult>(
+  session: Session<TExport>,
   ownsSession: boolean,
   readOnly: boolean,
   opts: TxOptions
-): Promise<Tx> {
+): Promise<Tx<TExport>> {
   validateTxIsolation(opts.isolation);
   const beginSQL = readOnly ? "BEGIN READ ONLY" : "BEGIN";
   try {
-    await session.exec(beginSQL, {
+    await session.exec(beginSQL, undefined, {
       database: opts.database,
       readOnly: false,
-      timeoutMs: opts.timeoutMs ?? 0,
+      timeoutMs: opts.timeoutMs,
       headers: opts.headers,
       signal: opts.signal,
     });
@@ -272,15 +298,20 @@ export async function startTxOnSession(
     }
     throw err;
   }
-  return new Tx(session, ownsSession, readOnly, opts.timeoutMs ?? 0, opts.headers);
+  return new Tx<TExport>(session, ownsSession, readOnly, opts.timeoutMs, opts.headers);
 }
 
-export async function runTxWithRetries<R>(
+function isTxConflict(err: unknown): boolean {
+  return err instanceof TransactionConflictError || isErrorCode(err, ErrorCode.TransactionConflict);
+}
+
+export async function runTxWithRetries<R, TExport extends ExportResult>(
   opts: TxOptions,
-  begin: () => Promise<Tx>,
-  fn: (tx: Tx) => Promise<R>
+  begin: () => Promise<Tx<TExport>>,
+  fn: (tx: Tx<TExport>) => Promise<R>
 ): Promise<R> {
-  const maxRetries = opts.maxRetries && opts.maxRetries > 0 ? opts.maxRetries : 0;
+  const configured = opts.retries ?? opts.maxRetries ?? 0;
+  const maxRetries = configured > 0 ? configured : 0;
   const initialMs =
     opts.retryInitialBackoffMs && opts.retryInitialBackoffMs > 0 ? opts.retryInitialBackoffMs : 50;
   const maxMs = Math.max(
@@ -293,12 +324,12 @@ export async function runTxWithRetries<R>(
     if (attempt > 0) {
       await sleepBackoff(attempt, initialMs, maxMs, opts.signal);
     }
-    let tx: Tx;
+    let tx: Tx<TExport>;
     try {
       tx = await begin();
     } catch (err) {
       lastErr = err;
-      if (isErrorCode(err, ErrorCode.TransactionConflict) && attempt < maxRetries) {
+      if (isTxConflict(err) && attempt < maxRetries) {
         continue;
       }
       throw err;
@@ -311,7 +342,7 @@ export async function runTxWithRetries<R>(
     } catch (err) {
       await tx.rollback().catch(() => {});
       lastErr = err;
-      if (isErrorCode(err, ErrorCode.TransactionConflict) && attempt < maxRetries) {
+      if (isTxConflict(err) && attempt < maxRetries) {
         continue;
       }
       throw err;

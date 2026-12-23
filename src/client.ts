@@ -1,205 +1,368 @@
 import { Batch } from "./batch.js";
-import { CoordinatorError, ErrorCode, createClosedError } from "./errors.js";
+import {
+  ConnectionError,
+  CoordinatorError,
+  ErrorCode,
+  PermissionError,
+  createClosedError,
+  createInvalidConfigError,
+} from "./errors.js";
+import {
+  defaultExportResultFactory,
+  executeInsert,
+  resolveParamsAndOptions,
+  type Executor,
+  type ExportResultFactory,
+  type InsertData,
+  type InsertOptions,
+  type QueryParams,
+  type RequestOptions,
+} from "./executor.js";
 import { Format, type FormatName } from "./formats.js";
 import {
+  runAfterResponseHooks,
+  runBeforeRequestHooks,
+  runErrorHooks,
+  sanitizeHeadersForHook,
+  type BeforeRequestEvent,
+  type ClientHooks,
+} from "./hooks.js";
+import {
   normalizeOptions,
+  parseDSN,
   type BatchOptions,
   type ClientOptions,
   type NormalizedConfig,
-  type QueryOptions,
   type SessionOptions,
   type TxOptions,
 } from "./options.js";
-import { createRetryTransport } from "./retry.js";
-import { Rows } from "./rows.js";
 import {
-  Session,
-  collectWebStream,
+  ExecResult,
+  ExportResult,
+  InsertResult,
   drainWebStream,
-  formatParamsRecord,
-} from "./session.js";
+  type ResponseMeta,
+} from "./results.js";
+import { createRetryTransport } from "./retry.js";
+import { QueryResult } from "./rows.js";
+import { Session, formatParamsRecord, type SessionHost } from "./session.js";
+import { bindPositional, prepareForFormat } from "./sql.js";
 import {
-  bindPositional,
-  hasTrailingFormatClause,
-  prepareForFormat,
-  stripTrailingSemicolons,
-} from "./sql.js";
-import type {
-  ExecuteRequest,
-  InsertBodyInput,
-  InsertRequest,
-  PingResult,
-  Transport,
+  mergeHeadersCaseInsensitive,
+  nowMs,
+  type ExecuteRequest,
+  type ExecuteResponse,
+  type InsertRequest,
+  type InsertResponse,
+  type PingResult,
+  type Transport,
 } from "./transport.js";
+import { FetchTransport } from "./transport-fetch.js";
 import { runTxWithRetries, startTxOnSession, type Tx } from "./tx.js";
 
 export type TransportFactory = (cfg: NormalizedConfig) => Transport;
 
-/**
- * Concurrency-safe CoordinatorDB client. Create one Client per cluster/endpoint
- * and reuse it across requests; call close() (or use `await using`) on shutdown.
- */
-export class Client {
+interface SharedRootState {
+  closed: boolean;
+}
+
+const CLONE_INIT_TAG = Symbol("coordinatordb.cloneInit");
+
+interface InternalCloneInit<TExport extends ExportResult> {
+  readonly [CLONE_INIT_TAG]: true;
   readonly config: NormalizedConfig;
   readonly transport: Transport;
+  readonly rootState: SharedRootState;
+  readonly hooks: readonly ClientHooks[];
+  readonly createExportResult: ExportResultFactory<TExport>;
+}
+
+/**
+ * Concurrency-safe CoordinatorDB v2 Client with Immutable Scoped Clones (`with*`)
+ * and short direct methods (CLIENT_CONTRACT.md §9): unified `Executor` (`query`,
+ * `exec`, `insert`, `batch`, `export`), scoped `session()`/`transaction()`, health
+ * (`ping`, `version`), shared transport pool with non-owning close on clones, and
+ * lifecycle observability hooks.
+ */
+export class Client<TExport extends ExportResult = ExportResult> implements Executor<TExport> {
+  readonly config: NormalizedConfig;
+  readonly transport: Transport;
+
+  private readonly rootState: SharedRootState;
+  private readonly ownsTransport: boolean;
+  private readonly hooks: readonly ClientHooks[];
+  private readonly createExportResult: ExportResultFactory<TExport>;
   private closed = false;
 
-  constructor(opts: ClientOptions, defaultTransportFactory: TransportFactory) {
-    this.config = normalizeOptions(opts);
-    let tr = opts.transport ?? defaultTransportFactory(this.config);
-    if (opts.retry && opts.retry.maxRetries > 0) {
-      tr = createRetryTransport(tr, opts.retry);
+  constructor(
+    options: ClientOptions = {},
+    defaultTransportFactory?: TransportFactory,
+    exportResultFactory?: ExportResultFactory<TExport>
+  ) {
+    if (isInternalCloneInit<TExport>(options)) {
+      this.config = options.config;
+      this.transport = options.transport;
+      this.rootState = options.rootState;
+      this.ownsTransport = false;
+      this.hooks = options.hooks;
+      this.createExportResult = options.createExportResult;
+    } else {
+      const opts = options ?? {};
+      this.config = normalizeOptions(opts);
+      const factory = defaultTransportFactory ?? ((cfg) => new FetchTransport(cfg));
+      let tr = opts.transport ?? factory(this.config);
+      if (opts.retry && opts.retry.maxRetries > 0) {
+        tr = createRetryTransport(tr, opts.retry);
+      }
+      if (opts.wrapTransport) {
+        tr = opts.wrapTransport(tr);
+      }
+      this.transport = tr;
+      this.rootState = { closed: false };
+      this.ownsTransport = true;
+      this.hooks = normalizeHooks(opts.hooks);
+      this.createExportResult =
+        exportResultFactory ??
+        (defaultExportResultFactory as unknown as ExportResultFactory<TExport>);
     }
-    if (opts.wrapTransport) {
-      tr = opts.wrapTransport(tr);
-    }
-    this.transport = tr;
   }
 
-  /** Reports whether this client has been closed. */
+  /**
+   * Connects to CoordinatorDB from a canonical DSN string or structured ClientOptions.
+   * (The Web/Edge build uses FetchTransport; the Node.js entrypoint overrides this to use NodeHttpTransport.)
+   */
+  static connect(optionsOrDsn?: ClientOptions | string): Client {
+    const opts = typeof optionsOrDsn === "string" ? parseDSN(optionsOrDsn) : (optionsOrDsn ?? {});
+    return new Client(opts, (cfg) => new FetchTransport(cfg));
+  }
+
+  /** Reports whether this client (or its root transport owner) has been closed. */
   get isClosed(): boolean {
-    return this.closed;
+    return this.closed || this.rootState.closed;
   }
 
-  /** Releases idle pooled connections. Safe to call multiple times. */
+  /**
+   * Releases idle pooled connections when called on the root Client.
+   * On scoped clones created via with*(), marks only the clone closed without
+   * tearing down the shared underlying transport pool (CLIENT_CONTRACT.md §9.1).
+   */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.transport.close();
+    if (this.ownsTransport && !this.rootState.closed) {
+      this.rootState.closed = true;
+      await this.transport.close();
+    }
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 
+  /** Returns an immutable scoped clone targeting a different default database. */
+  withDatabase(database: string): this {
+    this.assertOpen();
+    const trimmed = database.trim();
+    if (!trimmed) {
+      throw createInvalidConfigError("database cannot be empty");
+    }
+    return this.cloneWith({
+      config: { ...this.config, database: trimmed },
+    });
+  }
+
+  /** Returns an immutable scoped clone with read-only mode enabled or disabled. */
+  withReadOnly(readOnly = true): this {
+    this.assertOpen();
+    return this.cloneWith({
+      config: { ...this.config, readOnly: Boolean(readOnly) },
+    });
+  }
+
+  /** Returns an immutable scoped clone with an overridden default per-request timeout in ms. */
+  withTimeout(timeoutMs: number): this {
+    this.assertOpen();
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw createInvalidConfigError(`timeoutMs must be >= 0 (got ${timeoutMs})`);
+    }
+    return this.cloneWith({
+      config: { ...this.config, queryTimeoutMs: timeoutMs },
+    });
+  }
+
+  /** Returns an immutable scoped clone with custom headers merged case-insensitively. */
+  withHeaders(headers: Readonly<Record<string, string>>): this {
+    this.assertOpen();
+    return this.cloneWith({
+      config: {
+        ...this.config,
+        headers: mergeHeadersCaseInsensitive(this.config.headers, headers),
+      },
+    });
+  }
+
+  /** Returns an immutable scoped clone with a single custom header set/overridden. */
+  withHeader(name: string, value: string): this {
+    this.assertOpen();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw createInvalidConfigError("header name cannot be empty");
+    }
+    return this.withHeaders({ [trimmed]: value });
+  }
+
+  /** Returns an immutable scoped clone with additional lifecycle observability hooks appended. */
+  withHook(hooks: ClientHooks): this {
+    this.assertOpen();
+    return this.cloneWith({
+      hooks: [...this.hooks, hooks],
+    });
+  }
+
+  /** Returns an immutable scoped clone toggling lossless Uint8Array decoding for String/FixedString columns. */
+  withRawStrings(rawStrings = true): this {
+    this.assertOpen();
+    return this.cloneWith({
+      config: { ...this.config, rawStrings: Boolean(rawStrings) },
+    });
+  }
+
   /** Verifies server reachability and (when credentials are configured) authentication. */
   async ping(signal?: AbortSignal): Promise<PingResult> {
     this.assertOpen();
-    return this.transport.ping(signal);
+    const defaultEndpoint = this.config.endpoints[0]?.baseURL ?? "";
+    const mergedHeaders = this.effectiveHeaders();
+    const hasAuth =
+      Boolean(this.config.username || this.config.password) ||
+      hasHeaderCaseInsensitive(mergedHeaders, "authorization");
+    const beforeEvent: BeforeRequestEvent = {
+      method: "GET",
+      endpoint: defaultEndpoint,
+      path: hasAuth ? "/" : "/ping",
+      database: this.config.database,
+      readOnly: true,
+      headers: sanitizeHeadersForHook(mergedHeaders),
+    };
+    await runBeforeRequestHooks(this.hooks, beforeEvent);
+    const startedAt = nowMs();
+    try {
+      const result = await this.transport.ping(signal, {
+        headers: this.config.headers,
+        timeoutMs: this.config.queryTimeoutMs > 0 ? this.config.queryTimeoutMs : undefined,
+      });
+      await runAfterResponseHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: result.endpoint,
+        httpStatus: 200,
+        durationMs: result.latencyMs,
+      });
+      return result;
+    } catch (err) {
+      await runErrorHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: extractErrorEndpoint(err, defaultEndpoint),
+        error: err,
+        httpStatus: extractErrorStatus(err),
+        durationMs: Math.max(0, nowMs() - startedAt),
+      });
+      throw err;
+    }
   }
 
-  /** Returns the running CoordinatorDB server version string (via SELECT version()). */
-  async serverVersion(signal?: AbortSignal): Promise<string> {
-    return this.queryScalar<string>("SELECT version()", { readOnly: true, signal });
+  /** Returns the running CoordinatorDB server version string (SELECT version()). */
+  async version(signal?: AbortSignal): Promise<string> {
+    const res = await this.query("SELECT version()", undefined, {
+      readOnly: true,
+      signal,
+    });
+    return res.scalar<string>();
   }
 
-  /** Executes a SQL statement that does not return a result set (DDL, DML, SYSTEM). */
-  async exec(sql: string, opts: QueryOptions = {}): Promise<void> {
+  /** Executes a result-producing SQL query and returns a lazy O(1)-memory QueryResult<T>. */
+  async query<T = Record<string, unknown>>(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<T>> {
     this.assertOpen();
-    const req = this.buildExecRequest(sql, "", opts, false);
-    const resp = await this.transport.execute(req);
+    const { options: resolvedOpts } = resolveParamsAndOptions(params, options);
+    const req = this.buildExecRequest(sql, Format.TSVWithNamesAndTypes, params, options);
+    const resp = await this.dispatchExecute(req);
+    const meta: ResponseMeta = {
+      endpoint: resp.endpoint,
+      durationMs: resp.durationMs,
+      httpStatus: resp.statusCode,
+      inTransaction: resp.inTransaction,
+    };
+    return QueryResult.create<T>(resp.body, resp.contentType, {
+      rawStrings: resolvedOpts.rawStrings ?? this.config.rawStrings,
+      bigIntUInt64: resolvedOpts.bigIntUInt64,
+      meta,
+    });
+  }
+
+  /** Executes a DDL/DML/control SQL statement (draining body to surface mid-stream errors). */
+  async exec(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<ExecResult> {
+    this.assertOpen();
+    const startedAt = nowMs();
+    const req = this.buildExecRequest(sql, "", params, options);
+    const resp = await this.dispatchExecute(req);
     await drainWebStream(resp.body);
+    return new ExecResult({
+      endpoint: resp.endpoint,
+      durationMs: Math.max(resp.durationMs, nowMs() - startedAt),
+      httpStatus: resp.statusCode,
+      inTransaction: resp.inTransaction,
+    });
   }
 
-  /** Executes a SQL query and returns an O(1)-memory streaming Rows<T> cursor. */
-  async query<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<Rows<T>> {
+  /** Inserts row arrays/iterables or raw formatted bytes/streams into table (identifier safely quoted). */
+  async insert(
+    table: string,
+    data: InsertData,
+    options: InsertOptions = {}
+  ): Promise<InsertResult> {
     this.assertOpen();
-    if (opts.format && opts.format !== Format.TSVWithNamesAndTypes) {
-      throw new Error(
-        `coordinatordb: query() requires ${Format.TSVWithNamesAndTypes} (got format=${JSON.stringify(opts.format)}); use exportStream() for other formats`
-      );
-    }
-    const req = this.buildExecRequest(sql, Format.TSVWithNamesAndTypes, opts, true);
-    const resp = await this.transport.execute(req);
-    return Rows.create<T>(resp.body, resp.contentType, { rawStrings: opts.rawStrings });
-  }
-
-  /** Executes a query and returns all decoded rows as an array. */
-  async queryAll<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T[]> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.toArray();
-  }
-
-  /** Executes a query expecting exactly one row (throws NO_ROWS / TOO_MANY_ROWS otherwise). */
-  async queryOne<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.one();
-  }
-
-  /** Executes a query expecting zero or one row (returns null on zero rows). */
-  async queryMaybeOne<T = Record<string, unknown>>(
-    sql: string,
-    opts: QueryOptions = {}
-  ): Promise<T | null> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.maybeOne();
-  }
-
-  /** Executes a single-column single-row scalar query (e.g. SELECT count() FROM events). */
-  async queryScalar<S = unknown>(sql: string, opts: QueryOptions = {}): Promise<S> {
-    const rows = await this.query(sql, opts);
-    return rows.scalar<S>();
-  }
-
-  /**
-   * Executes query in any of the 22 CoordinatorDB formats (Parquet, Arrow, JSONLines,
-   * CSV, XLSX, etc.) and returns the raw streaming ReadableStream<Uint8Array>.
-   */
-  async exportStream(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<ReadableStream<Uint8Array>> {
-    this.assertOpen();
-    if (!format) {
-      throw new Error("coordinatordb: exportStream requires a non-empty format");
-    }
-    const req = this.buildExecRequest(sql, format, opts, true);
-    const resp = await this.transport.execute(req);
-    return resp.body;
-  }
-
-  /** Executes query in the requested format and collects the raw bytes into a Uint8Array. */
-  async exportBytes(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<Uint8Array> {
-    const stream = await this.exportStream(sql, format, opts);
-    return collectWebStream(stream);
-  }
-
-  /** Streams pre-formatted rows directly into CoordinatorDB ("INSERT INTO ... FORMAT <fmt>"). */
-  async insertStream(
-    insertSQL: string,
-    format: FormatName,
-    body: InsertBodyInput,
-    opts: QueryOptions = {}
-  ): Promise<void> {
-    this.assertOpen();
-    if (!format) {
-      throw new Error("coordinatordb: insertStream requires a non-empty format");
-    }
-    const effectiveRO = opts.readOnly ?? this.config.readOnly;
+    const effectiveRO = options.readOnly ?? this.config.readOnly;
     if (effectiveRO) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot execute INSERT on a read-only client",
         httpStatus: 403,
       });
     }
-    let prefix = stripTrailingSemicolons(insertSQL).trim();
-    if (!hasTrailingFormatClause(prefix)) {
-      prefix = `${prefix} FORMAT ${format}`;
-    }
-    const req: InsertRequest = {
-      database: opts.database || this.config.database,
-      query: prefix,
-      params: formatParamsRecord(opts.params),
-      headers: opts.headers,
-      body,
-      timeoutMs: opts.timeoutMs ?? 0,
-      signal: opts.signal,
-    };
-    await this.transport.insert(req);
+    return executeInsert(
+      {
+        defaultEndpoint: this.config.endpoints[0]?.baseURL ?? "",
+        submitRaw: (queryPrefix, body, opts) =>
+          this.dispatchInsert({
+            database: opts.database || this.config.database,
+            query: queryPrefix,
+            params: formatParamsRecord(opts.params),
+            headers: mergeHeadersCaseInsensitive(this.config.headers, opts.headers),
+            body,
+            timeoutMs:
+              opts.timeoutMs !== undefined ? opts.timeoutMs : this.config.queryTimeoutMs,
+            signal: opts.signal,
+          }),
+        createBatch: (target, batchOpts) => this.batch(target, batchOpts),
+      },
+      table,
+      data,
+      options
+    );
   }
 
-  /** Starts an O(1)-memory streaming batch insert. */
-  prepareBatch(insertSQL: string, opts: BatchOptions = {}): Batch {
+  /** Opens an O(1)-memory streaming Batch targeting a table name or INSERT INTO statement. */
+  batch(target: string, opts: BatchOptions = {}): Batch {
     this.assertOpen();
     if (this.config.readOnly) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot prepare batch INSERT on a read-only client",
@@ -209,24 +372,85 @@ export class Client {
     return new Batch(
       {
         defaultDatabase: this.config.database,
-        submitInsert: (req) => this.transport.insert(req),
+        defaultEndpoint: this.config.endpoints[0]?.baseURL ?? "",
+        defaultTimeoutMs: this.config.queryTimeoutMs,
+        submitInsert: (req) =>
+          this.dispatchInsert({
+            ...req,
+            headers: mergeHeadersCaseInsensitive(this.config.headers, req.headers),
+          }),
       },
-      insertSQL,
+      target,
       opts
     );
   }
 
-  /** Opens a stateful server-side HTTP Session (USE, SET, TEMP TABLE, PREPARE/EXECUTE, Tx). */
-  newSession(opts: SessionOptions = {}): Session {
+  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats without buffering. */
+  async export(
+    sql: string,
+    format: FormatName,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<TExport> {
     this.assertOpen();
-    return new Session(this, opts);
+    if (!format) {
+      throw createInvalidConfigError("export() requires a non-empty format");
+    }
+    const req = this.buildExecRequest(sql, format, params, options);
+    const resp = await this.dispatchExecute(req);
+    const meta: ResponseMeta = {
+      endpoint: resp.endpoint,
+      durationMs: resp.durationMs,
+      httpStatus: resp.statusCode,
+      inTransaction: resp.inTransaction,
+    };
+    return this.createExportResult({
+      body: resp.body,
+      format,
+      contentType: resp.contentType,
+      meta,
+    });
   }
 
-  /** Starts an interactive MVCC Snapshot Isolation transaction backed by a stateful HTTP session. */
-  async beginTx(opts: TxOptions = {}): Promise<Tx> {
+  /** Opens a manual stateful Session (caller owns session.close()). */
+  openSession(opts: SessionOptions = {}): Session<TExport> {
+    this.assertOpen();
+    const self = this;
+    const host: SessionHost<TExport> = {
+      config: this.config,
+      get isClosed(): boolean {
+        return self.isClosed;
+      },
+      createExportResult: this.createExportResult,
+      dispatchExecute: (req) => this.dispatchExecute(req),
+      dispatchInsert: (req) => this.dispatchInsert(req),
+      dispatchCloseSession: (sessionID, signal, headers) =>
+        this.dispatchCloseSession(sessionID, signal, headers),
+    };
+    return new Session<TExport>(host, opts);
+  }
+
+  /**
+   * Opens a stateful Session, executes fn(session), returns its result, and
+   * ALWAYS closes the session via session_close=1 in finally (even on thrown errors).
+   */
+  async session<R>(
+    fn: (session: Session<TExport>) => Promise<R>,
+    options?: SessionOptions
+  ): Promise<R> {
+    const sess = this.openSession(options);
+    try {
+      return await fn(sess);
+    } finally {
+      await sess.close().catch(() => {});
+    }
+  }
+
+  /** Starts a manual interactive MVCC transaction (caller owns commit() / rollback()). */
+  async beginTransaction(opts: TxOptions = {}): Promise<Tx<TExport>> {
     this.assertOpen();
     const readOnly = opts.readOnly ?? this.config.readOnly;
-    const sess = new Session(this, {
+    const sess = this.openSession({
       database: opts.database,
       timeoutSec: opts.sessionTimeoutSec,
       readOnly,
@@ -236,17 +460,38 @@ export class Client {
   }
 
   /**
-   * Runs fn inside an interactive MVCC transaction, automatically committing on
-   * success, rolling back on error, and optionally retrying on MVCC conflict
-   * when opts.maxRetries > 0.
+   * Runs fn inside an interactive MVCC transaction, committing on normal completion,
+   * rolling back on error, closing owned sessions, and optionally retrying from BEGIN
+   * on TransactionConflictError when options.retries > 0.
    */
-  async tx<R>(fn: (tx: Tx) => Promise<R>, opts: TxOptions = {}): Promise<R> {
-    this.assertOpen();
-    return runTxWithRetries(opts, () => this.beginTx(opts), fn);
+  transaction<R>(
+    fn: (tx: Tx<TExport>) => Promise<R>,
+    options: TxOptions = {}
+  ): Promise<R> {
+    if (this.isClosed) {
+      return Promise.reject(createClosedError("Client"));
+    }
+    return runTxWithRetries(options, () => this.beginTransaction(options), fn);
+  }
+
+  private cloneWith(overrides: {
+    config?: NormalizedConfig;
+    hooks?: readonly ClientHooks[];
+  }): this {
+    const Ctor = this.constructor as new (options?: ClientOptions) => this;
+    const init: InternalCloneInit<TExport> = {
+      [CLONE_INIT_TAG]: true,
+      config: overrides.config ?? this.config,
+      transport: this.transport,
+      rootState: this.rootState,
+      hooks: overrides.hooks ?? this.hooks,
+      createExportResult: this.createExportResult,
+    };
+    return new Ctor(init as unknown as ClientOptions);
   }
 
   private assertOpen(): void {
-    if (this.closed) {
+    if (this.isClosed) {
       throw createClosedError("Client");
     }
   }
@@ -254,22 +499,182 @@ export class Client {
   private buildExecRequest(
     sql: string,
     fixedFormat: FormatName | "",
-    opts: QueryOptions,
-    lockFormat: boolean
+    params?: QueryParams,
+    options?: RequestOptions
   ): ExecuteRequest {
-    const boundSQL = bindPositional(sql, opts.args);
-    const fmt = lockFormat ? fixedFormat : opts.format ?? fixedFormat;
-    const preparedSQL = prepareForFormat(boundSQL, fmt);
-    const params = formatParamsRecord(opts.params);
+    const { args, namedParams, options: opts } = resolveParamsAndOptions(params, options);
+    const boundSQL = bindPositional(sql, args);
+    const preparedSQL = prepareForFormat(boundSQL, fixedFormat);
+    const formattedParams = formatParamsRecord(namedParams);
 
     return {
       database: opts.database || this.config.database,
       sql: preparedSQL,
-      params,
-      headers: opts.headers,
+      params: formattedParams,
+      headers: mergeHeadersCaseInsensitive(this.config.headers, opts.headers),
       readOnly: opts.readOnly ?? this.config.readOnly,
-      timeoutMs: opts.timeoutMs ?? 0,
+      timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : this.config.queryTimeoutMs,
       signal: opts.signal,
     };
   }
+
+  private effectiveHeaders(extra?: Readonly<Record<string, string>>): Record<string, string> {
+    return mergeHeadersCaseInsensitive(this.config.headers, extra);
+  }
+
+  private async dispatchExecute(req: ExecuteRequest): Promise<ExecuteResponse> {
+    const defaultEndpoint = this.config.endpoints[0]?.baseURL ?? "";
+    const mergedHeaders = this.effectiveHeaders(req.headers);
+    const reqWithHeaders: ExecuteRequest = {
+      ...req,
+      headers: mergedHeaders,
+    };
+    const beforeEvent: BeforeRequestEvent = {
+      method: req.readOnly ? "GET" : "POST",
+      endpoint: defaultEndpoint,
+      path: "/",
+      database: req.database || this.config.database,
+      sql: req.sql,
+      readOnly: req.readOnly,
+      sessionId: req.session?.id,
+      headers: sanitizeHeadersForHook(mergedHeaders),
+    };
+    await runBeforeRequestHooks(this.hooks, beforeEvent);
+    const startedAt = nowMs();
+    try {
+      const resp = await this.transport.execute(reqWithHeaders);
+      await runAfterResponseHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: resp.endpoint || defaultEndpoint,
+        httpStatus: resp.statusCode,
+        durationMs: resp.durationMs,
+        inTransaction: resp.inTransaction,
+      });
+      return resp;
+    } catch (err) {
+      await runErrorHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: extractErrorEndpoint(err, defaultEndpoint),
+        error: err,
+        httpStatus: extractErrorStatus(err),
+        durationMs: Math.max(0, nowMs() - startedAt),
+      });
+      throw err;
+    }
+  }
+
+  private async dispatchInsert(req: InsertRequest): Promise<InsertResponse> {
+    const defaultEndpoint = this.config.endpoints[0]?.baseURL ?? "";
+    const mergedHeaders = this.effectiveHeaders(req.headers);
+    const reqWithHeaders: InsertRequest = {
+      ...req,
+      headers: mergedHeaders,
+    };
+    const beforeEvent: BeforeRequestEvent = {
+      method: "POST",
+      endpoint: defaultEndpoint,
+      path: "/",
+      database: req.database || this.config.database,
+      sql: req.query,
+      readOnly: false,
+      sessionId: req.session?.id,
+      headers: sanitizeHeadersForHook(mergedHeaders),
+    };
+    await runBeforeRequestHooks(this.hooks, beforeEvent);
+    const startedAt = nowMs();
+    try {
+      const resp = await this.transport.insert(reqWithHeaders);
+      const normalized: InsertResponse = resp ?? {
+        statusCode: 200,
+        endpoint: defaultEndpoint,
+        durationMs: Math.max(0, nowMs() - startedAt),
+      };
+      await runAfterResponseHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: normalized.endpoint || defaultEndpoint,
+        httpStatus: normalized.statusCode,
+        durationMs: normalized.durationMs,
+        inTransaction: normalized.inTransaction,
+      });
+      return normalized;
+    } catch (err) {
+      await runErrorHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: extractErrorEndpoint(err, defaultEndpoint),
+        error: err,
+        httpStatus: extractErrorStatus(err),
+        durationMs: Math.max(0, nowMs() - startedAt),
+      });
+      throw err;
+    }
+  }
+
+  private async dispatchCloseSession(
+    sessionID: string,
+    signal?: AbortSignal,
+    extraHeaders?: Readonly<Record<string, string>>
+  ): Promise<void> {
+    const defaultEndpoint = this.config.endpoints[0]?.baseURL ?? "";
+    const mergedHeaders = this.effectiveHeaders(extraHeaders);
+    const beforeEvent: BeforeRequestEvent = {
+      method: "POST",
+      endpoint: defaultEndpoint,
+      path: "/",
+      database: this.config.database,
+      readOnly: false,
+      sessionId: sessionID,
+      headers: sanitizeHeadersForHook(mergedHeaders),
+    };
+    await runBeforeRequestHooks(this.hooks, beforeEvent);
+    const startedAt = nowMs();
+    try {
+      await this.transport.closeSession(sessionID, signal, mergedHeaders);
+      await runAfterResponseHooks(this.hooks, {
+        ...beforeEvent,
+        httpStatus: 200,
+        durationMs: Math.max(0, nowMs() - startedAt),
+      });
+    } catch (err) {
+      await runErrorHooks(this.hooks, {
+        ...beforeEvent,
+        endpoint: extractErrorEndpoint(err, defaultEndpoint),
+        error: err,
+        httpStatus: extractErrorStatus(err),
+        durationMs: Math.max(0, nowMs() - startedAt),
+      });
+      throw err;
+    }
+  }
+}
+
+function isInternalCloneInit<TExport extends ExportResult>(
+  v: unknown
+): v is InternalCloneInit<TExport> {
+  return typeof v === "object" && v !== null && CLONE_INIT_TAG in v;
+}
+
+function normalizeHooks(hooks?: ClientHooks | readonly ClientHooks[]): readonly ClientHooks[] {
+  if (!hooks) return [];
+  return Array.isArray(hooks) ? [...hooks] : [hooks as ClientHooks];
+}
+
+function extractErrorStatus(err: unknown): number {
+  if (err instanceof CoordinatorError) {
+    return err.httpStatus;
+  }
+  return 0;
+}
+
+function extractErrorEndpoint(err: unknown, fallback: string): string {
+  if (err instanceof ConnectionError && err.endpoint) {
+    return err.endpoint;
+  }
+  return fallback;
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: string): boolean {
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lowerName) return true;
+  }
+  return false;
 }

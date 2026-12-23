@@ -1,4 +1,4 @@
-/** All 22 built-in CoordinatorDB data formats. */
+/** All 23 built-in CoordinatorDB data formats. */
 export const Format = {
   ArrowFile: "arrow_file",
   ArrowStream: "arrow_stream",
@@ -6,6 +6,7 @@ export const Format = {
   BinaryRows: "binary_rows",
   BinaryRowsWithNames: "binary_rows_with_column_names",
   BinaryRowsWithNamesAndTypes: "binary_rows_with_column_names_and_types",
+  Chart: "chart",
   CSV: "csv",
   CSVWithNames: "csv_with_column_names",
   CSVWithNamesAndTypes: "csv_with_column_names_and_types",
@@ -34,6 +35,7 @@ export const ALL_FORMATS: readonly FormatName[] = [
   Format.BinaryRows,
   Format.BinaryRowsWithNames,
   Format.BinaryRowsWithNamesAndTypes,
+  Format.Chart,
   Format.CSV,
   Format.CSVWithNames,
   Format.CSVWithNamesAndTypes,
@@ -81,6 +83,7 @@ const OUTPUT_FORMATS: ReadonlySet<string> = new Set([
   Format.BinaryColumnBlocks,
   Format.BinaryRowsWithNames,
   Format.BinaryRowsWithNamesAndTypes,
+  Format.Chart,
   Format.CSV,
   Format.CSVWithNames,
   Format.CSVWithNamesAndTypes,

@@ -1,4 +1,4 @@
-import { CoordinatorError, ErrorCode } from "./errors.js";
+import { ConnectionError, CoordinatorError, ErrorCode } from "./errors.js";
 import type { EndpointConfig, NormalizedConfig } from "./options.js";
 
 export const MAX_ERROR_BODY_BYTES = 64 * 1024;
@@ -11,6 +11,12 @@ export interface PingResult {
   readonly message: string;
   readonly latencyMs: number;
   readonly endpoint: string;
+}
+
+/** Optional per-call overrides for Transport.ping(). */
+export interface PingOptions {
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
 }
 
 /** Monotonic millisecond clock using performance.now() with Date.now() fallback. */
@@ -30,7 +36,7 @@ export interface SessionRequestOptions {
   readonly check: boolean;
 }
 
-/** Input body accepted by InsertRequest / Client.insertStream. */
+/** Input body accepted by InsertRequest / raw Executor.insert(). */
 export type InsertBodyInput =
   | ReadableStream<Uint8Array>
   | AsyncIterable<Uint8Array | string>
@@ -45,7 +51,7 @@ export interface ExecuteRequest {
   readonly headers?: Readonly<Record<string, string>>;
   readonly session?: SessionRequestOptions;
   readonly readOnly: boolean;
-  readonly timeoutMs: number;
+  readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -54,6 +60,8 @@ export interface ExecuteResponse {
   readonly body: ReadableStream<Uint8Array>;
   readonly contentType: string;
   readonly statusCode: number;
+  readonly endpoint: string;
+  readonly durationMs: number;
   readonly inTransaction?: boolean;
 }
 
@@ -65,15 +73,23 @@ export interface InsertRequest {
   readonly headers?: Readonly<Record<string, string>>;
   readonly session?: SessionRequestOptions;
   readonly body: InsertBodyInput;
-  readonly timeoutMs: number;
+  readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+}
+
+/** Low-level response returned by Transport.insert. */
+export interface InsertResponse {
+  readonly statusCode: number;
+  readonly endpoint: string;
+  readonly durationMs: number;
+  readonly inTransaction?: boolean;
 }
 
 /** Pluggable wire transport interface used by Client, Session, Tx, and Batch. */
 export interface Transport {
-  ping(signal?: AbortSignal): Promise<PingResult>;
+  ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult>;
   execute(req: ExecuteRequest): Promise<ExecuteResponse>;
-  insert(req: InsertRequest): Promise<void>;
+  insert(req: InsertRequest): Promise<InsertResponse>;
   closeSession(
     sessionID: string,
     signal?: AbortSignal,
@@ -199,8 +215,11 @@ const PRE_CONNECT_ERROR_CODES = new Set([
   "EAI_AGAIN",
 ]);
 
-function isPreConnectError(err: unknown, depth = 0): boolean {
+export function isPreConnectError(err: unknown, depth = 0): boolean {
   if (!err || typeof err !== "object" || depth > 4) return false;
+  if (err instanceof ConnectionError) {
+    return err.dialFailed;
+  }
   const obj = err as {
     dialFailed?: unknown;
     code?: unknown;
@@ -218,6 +237,53 @@ function isPreConnectError(err: unknown, depth = 0): boolean {
     return obj.errors.every((e) => isPreConnectError(e, depth + 1));
   }
   return false;
+}
+
+export function isTimeoutError(err: unknown, depth = 0): boolean {
+  if (!err || typeof err !== "object" || depth > 4) return false;
+  if (err instanceof ConnectionError) {
+    return err.timedOut;
+  }
+  const obj = err as { name?: unknown; code?: unknown; cause?: unknown };
+  if (obj.name === "TimeoutError") return true;
+  if (obj.code === "ETIMEDOUT" || obj.code === "UND_ERR_CONNECT_TIMEOUT" || obj.code === "UND_ERR_HEADERS_TIMEOUT") {
+    return true;
+  }
+  if (obj.cause && isTimeoutError(obj.cause, depth + 1)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Wraps low-level network/dial/timeout errors into ConnectionError while
+ * preserving CoordinatorError and caller-initiated AbortError verbatim.
+ */
+export function wrapTransportError(
+  err: unknown,
+  endpoint: string,
+  requestTimedOut: boolean,
+  callerSignal?: AbortSignal,
+  dialFailedOverride?: boolean
+): unknown {
+  if (err instanceof CoordinatorError || err instanceof ConnectionError) {
+    return err;
+  }
+  if (callerSignal?.aborted) {
+    return err;
+  }
+  const timedOut = requestTimedOut || isTimeoutError(err);
+  const dialFailed = dialFailedOverride ?? isPreConnectError(err);
+  const msg =
+    err instanceof Error && err.message
+      ? `coordinatordb: connection error (${endpoint}): ${err.message}`
+      : `coordinatordb: connection error (${endpoint}): ${String(err)}`;
+  return new ConnectionError(msg, {
+    dialFailed,
+    timedOut,
+    endpoint,
+    cause: err,
+  });
 }
 
 export function shouldFailoverWrite(err: unknown, signal?: AbortSignal): boolean {

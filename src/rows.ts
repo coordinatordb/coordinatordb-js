@@ -1,4 +1,10 @@
-import { createClosedError, createNoRowsError, createTooManyRowsError } from "./errors.js";
+import {
+  createClosedError,
+  createInvalidConfigError,
+  createNoRowsError,
+  createTooManyRowsError,
+} from "./errors.js";
+import type { ResponseMeta } from "./results.js";
 import {
   TSVLineReader,
   parseTSVDataLine,
@@ -17,21 +23,34 @@ import {
 const UTF8_DECODER = new TextDecoder("utf-8");
 const UTF8_ENCODER = new TextEncoder();
 
-export interface RowsDecodeOptions {
+export interface QueryResultDecodeOptions {
   readonly rawStrings?: boolean;
+  /** When true (default), Int64/UInt64 decode as bigint; when false, decode as number. */
+  readonly bigIntUInt64?: boolean;
+  /** Response metadata attached to this QueryResult. */
+  readonly meta?: ResponseMeta;
   /** @internal Optional hook invoked once when the cursor is closed or fails initialization. */
   readonly onClose?: () => void;
 }
 
+const DEFAULT_META: ResponseMeta = {
+  endpoint: "",
+  durationMs: 0,
+  httpStatus: 200,
+};
+
 /**
  * O(1)-memory streaming cursor over CoordinatorDB's tsv_with_column_names_and_types
- * response stream. Implements AsyncIterable<T> and Symbol.asyncDispose.
+ * response stream. Implements AsyncIterable<T> and Symbol.asyncDispose and provides
+ * ergonomic collectors (all, one, first, scalar, column) plus ResponseMeta via meta().
  */
-export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
+export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T> {
   private readonly tsv: TSVLineReader;
   private readonly cols: readonly string[];
   private readonly colTypes: readonly ColumnType[];
   private readonly rawStrings: boolean;
+  private readonly bigIntUInt64: boolean;
+  private readonly _meta: ResponseMeta;
   private readonly onClose?: () => void;
   private closed = false;
   private eof = false;
@@ -41,6 +60,8 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
     cols: string[],
     colTypes: ColumnType[],
     rawStrings: boolean,
+    bigIntUInt64: boolean,
+    meta: ResponseMeta,
     eof: boolean,
     onClose?: () => void
   ) {
@@ -48,17 +69,21 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
     this.cols = cols;
     this.colTypes = colTypes;
     this.rawStrings = rawStrings;
+    this.bigIntUInt64 = bigIntUInt64;
+    this._meta = { ...meta };
     this.eof = eof;
     this.onClose = onClose;
   }
 
-  /** Creates a Rows cursor by reading and validating the two TSV header lines. */
+  /** Creates a QueryResult cursor by reading and validating the two TSV header lines. */
   static async create<T = Record<string, unknown>>(
     body: ReadableStream<Uint8Array>,
     contentType: string,
-    opts?: RowsDecodeOptions
-  ): Promise<Rows<T>> {
+    opts?: QueryResultDecodeOptions
+  ): Promise<QueryResult<T>> {
     const rawStrings = Boolean(opts?.rawStrings);
+    const bigIntUInt64 = opts?.bigIntUInt64 ?? true;
+    const meta = opts?.meta ?? DEFAULT_META;
     let notified = false;
     const notifyClose = opts?.onClose
       ? (): void => {
@@ -77,17 +102,17 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
         const firstLine = await tsv.readLine();
         await tsv.close(0);
         if (firstLine === null) {
-          return new Rows<T>(tsv, [], [], rawStrings, true, notifyClose);
+          return new QueryResult<T>(tsv, [], [], rawStrings, bigIntUInt64, meta, true, notifyClose);
         }
         throw new Error(
-          `coordinatordb: query returned headerless TSV (${JSON.stringify(contentType)}, first line ${JSON.stringify(UTF8_DECODER.decode(firstLine))}); remove explicit FORMAT clause or use exportStream()`
+          `coordinatordb: query returned headerless TSV (${JSON.stringify(contentType)}, first line ${JSON.stringify(UTF8_DECODER.decode(firstLine))}); remove explicit FORMAT clause or use export()`
         );
       }
 
       const nameLine = await tsv.readLine();
       if (nameLine === null) {
         await tsv.close(0);
-        return new Rows<T>(tsv, [], [], rawStrings, true, notifyClose);
+        return new QueryResult<T>(tsv, [], [], rawStrings, bigIntUInt64, meta, true, notifyClose);
       }
       const names = parseTSVHeaderLine(nameLine);
 
@@ -99,12 +124,17 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
       const types = parseTSVHeaderLine(typeLine);
 
       const colTypes = names.map((name, idx) => parseColumnType(name, types[idx] ?? "String"));
-      return new Rows<T>(tsv, names, colTypes, rawStrings, false, notifyClose);
+      return new QueryResult<T>(tsv, names, colTypes, rawStrings, bigIntUInt64, meta, false, notifyClose);
     } catch (err) {
       await tsv.close(0).catch(() => {});
       notifyClose?.();
       throw err;
     }
+  }
+
+  /** Response metadata (endpoint, durationMs, httpStatus, inTransaction). */
+  meta(): ResponseMeta {
+    return this._meta;
   }
 
   /** Result column names in order. */
@@ -120,7 +150,7 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
   /** Reads the next row as a positional array of decoded values, or null at EOF. */
   async nextArray(): Promise<unknown[] | null> {
     if (this.closed) {
-      throw createClosedError("Rows");
+      throw createClosedError("QueryResult");
     }
     if (this.eof) {
       await this.close();
@@ -136,7 +166,7 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
     const cells = parseTSVDataLine(line, this.colTypes);
     const out = new Array<unknown>(this.colTypes.length);
     for (let i = 0; i < this.colTypes.length; i++) {
-      out[i] = decodeCell(cells[i], this.colTypes[i], this.rawStrings);
+      out[i] = decodeCell(cells[i], this.colTypes[i], this.rawStrings, this.bigIntUInt64);
     }
     return out;
   }
@@ -152,14 +182,14 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
     return obj as T;
   }
 
-  /** Collects all remaining rows into an array and closes the stream. */
-  async toArray(): Promise<T[]> {
-    const out: T[] = [];
+  /** Materializes all remaining rows into an array and closes the stream. */
+  async all<R = T>(): Promise<R[]> {
+    const out: R[] = [];
     try {
       while (true) {
         const row = await this.next();
         if (row === null) break;
-        out.push(row);
+        out.push(row as unknown as R);
       }
       return out;
     } finally {
@@ -168,7 +198,7 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
   }
 
   /** Expects exactly one row and closes the stream; throws NO_ROWS or TOO_MANY_ROWS otherwise. */
-  async one(): Promise<T> {
+  async one<R = T>(): Promise<R> {
     try {
       const first = await this.next();
       if (first === null) {
@@ -178,30 +208,23 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
       if (second !== null) {
         throw createTooManyRowsError();
       }
-      return first;
+      return first as unknown as R;
     } finally {
       await this.close();
     }
   }
 
-  /** Expects zero or one row and closes the stream; throws TOO_MANY_ROWS if >1 row. */
-  async maybeOne(): Promise<T | null> {
+  /** Returns the first row, or null when 0 rows, cleanly closing any remaining stream. */
+  async first<R = T>(): Promise<R | null> {
     try {
-      const first = await this.next();
-      if (first === null) {
-        return null;
-      }
-      const second = await this.next();
-      if (second !== null) {
-        throw createTooManyRowsError();
-      }
-      return first;
+      const row = await this.next();
+      return row as unknown as R | null;
     } finally {
       await this.close();
     }
   }
 
-  /** Expects a single-column single-row scalar result and closes the stream. */
+  /** Expects a single-row result and returns column 0, closing the stream. */
   async scalar<S = unknown>(): Promise<S> {
     try {
       const first = await this.nextArray();
@@ -213,6 +236,45 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
         throw createTooManyRowsError();
       }
       return first[0] as S;
+    } finally {
+      await this.close();
+    }
+  }
+
+  /** Collects all values of a single column by name or 0-based index and closes the stream. */
+  async column<C = unknown>(nameOrIdx: string | number): Promise<C[]> {
+    try {
+      let colIdx: number;
+      if (typeof nameOrIdx === "number") {
+        if (
+          !Number.isInteger(nameOrIdx) ||
+          nameOrIdx < 0 ||
+          (this.cols.length > 0 && nameOrIdx >= this.cols.length)
+        ) {
+          throw createInvalidConfigError(
+            `column index ${nameOrIdx} out of range (0..${Math.max(0, this.cols.length - 1)})`
+          );
+        }
+        colIdx = nameOrIdx;
+      } else {
+        colIdx = this.cols.indexOf(nameOrIdx);
+        if (colIdx < 0) {
+          if (this.eof && this.cols.length === 0) {
+            return [];
+          }
+          throw createInvalidConfigError(
+            `unknown column ${JSON.stringify(nameOrIdx)} (available: ${this.cols.join(", ")})`
+          );
+        }
+      }
+
+      const out: C[] = [];
+      while (true) {
+        const arr = await this.nextArray();
+        if (arr === null) break;
+        out.push(arr[colIdx] as C);
+      }
+      return out;
     } finally {
       await this.close();
     }
@@ -247,7 +309,12 @@ export class Rows<T = Record<string, unknown>> implements AsyncIterable<T> {
 }
 
 /** Decodes a single TSVCell into its natural JS/TS value according to ColumnType. */
-export function decodeCell(cell: TSVCell, colType: ColumnType, rawStrings = false): unknown {
+export function decodeCell(
+  cell: TSVCell,
+  colType: ColumnType,
+  rawStrings = false,
+  bigIntUInt64 = true
+): unknown {
   if (cell.isNull || cell.data === null) {
     return null;
   }
@@ -265,13 +332,13 @@ export function decodeCell(cell: TSVCell, colType: ColumnType, rawStrings = fals
     switch (base) {
       case "ARRAY":
       case "QBIT":
-        return decodeArrayText(rawStr, colType, true);
+        return decodeArrayText(rawStr, colType, true, bigIntUInt64);
       case "NESTED":
-        return decodeNestedText(rawStr, colType, true);
+        return decodeNestedText(rawStr, colType, true, bigIntUInt64);
       case "MAP":
-        return decodeMapText(rawStr, colType, true);
+        return decodeMapText(rawStr, colType, true, bigIntUInt64);
       case "TUPLE":
-        return decodeTupleText(rawStr, colType, true);
+        return decodeTupleText(rawStr, colType, true, bigIntUInt64);
     }
   }
 
@@ -290,6 +357,7 @@ export function decodeCell(cell: TSVCell, colType: ColumnType, rawStrings = fals
       return Number.parseInt(text, 10);
     case "INT64":
     case "UINT64":
+      return bigIntUInt64 ? BigInt(text.trim()) : Number(text.trim());
     case "INT128":
     case "UINT128":
     case "INT256":
@@ -314,13 +382,13 @@ export function decodeCell(cell: TSVCell, colType: ColumnType, rawStrings = fals
       return JSON.parse(text);
     case "ARRAY":
     case "QBIT":
-      return decodeArrayText(text, colType, rawStrings);
+      return decodeArrayText(text, colType, rawStrings, bigIntUInt64);
     case "NESTED":
-      return decodeNestedText(text, colType, rawStrings);
+      return decodeNestedText(text, colType, rawStrings, bigIntUInt64);
     case "MAP":
-      return decodeMapText(text, colType, rawStrings);
+      return decodeMapText(text, colType, rawStrings, bigIntUInt64);
     case "TUPLE":
-      return decodeTupleText(text, colType, rawStrings);
+      return decodeTupleText(text, colType, rawStrings, bigIntUInt64);
     default:
       return text;
   }
@@ -365,7 +433,12 @@ function parseFloatText(s: string): number {
   }
 }
 
-function decodeArrayText(text: string, colType: ColumnType, rawStrings: boolean): unknown[] {
+function decodeArrayText(
+  text: string,
+  colType: ColumnType,
+  rawStrings: boolean,
+  bigIntUInt64: boolean
+): unknown[] {
   const trimmed = text.trim();
   if (trimmed.length < 2 || trimmed[0] !== "[" || trimmed[trimmed.length - 1] !== "]") {
     throw new Error(`coordinatordb: invalid Array literal ${JSON.stringify(text)}`);
@@ -374,10 +447,17 @@ function decodeArrayText(text: string, colType: ColumnType, rawStrings: boolean)
   if (!inner) return [];
   const items = splitCompositeItems(inner);
   const elemType = colType.elementType ?? parseColumnType("", "String");
-  return items.map((item) => decodeCell(compositeItemToCell(item, rawStrings), elemType, rawStrings));
+  return items.map((item) =>
+    decodeCell(compositeItemToCell(item, rawStrings), elemType, rawStrings, bigIntUInt64)
+  );
 }
 
-function decodeNestedText(text: string, colType: ColumnType, rawStrings: boolean): unknown[] {
+function decodeNestedText(
+  text: string,
+  colType: ColumnType,
+  rawStrings: boolean,
+  bigIntUInt64: boolean
+): unknown[] {
   const trimmed = text.trim();
   if (trimmed.length < 2 || trimmed[0] !== "[" || trimmed[trimmed.length - 1] !== "]") {
     throw new Error(`coordinatordb: invalid Nested literal ${JSON.stringify(text)}`);
@@ -395,13 +475,14 @@ function decodeNestedText(text: string, colType: ColumnType, rawStrings: boolean
     tupleTypes: colType.tupleTypes,
     stringTSVValue: false,
   };
-  return items.map((item) => decodeTupleText(item, tupleCol, rawStrings));
+  return items.map((item) => decodeTupleText(item, tupleCol, rawStrings, bigIntUInt64));
 }
 
 function decodeMapText(
   text: string,
   colType: ColumnType,
-  rawStrings: boolean
+  rawStrings: boolean,
+  bigIntUInt64: boolean
 ): Map<unknown, unknown> {
   const trimmed = text.trim();
   if (trimmed.length < 2 || trimmed[0] !== "{" || trimmed[trimmed.length - 1] !== "}") {
@@ -421,8 +502,8 @@ function decodeMapText(
     }
     const kRaw = entry.slice(0, colon).trim();
     const vRaw = entry.slice(colon + 1).trim();
-    const k = decodeCell(compositeItemToCell(kRaw, rawStrings), keyType, rawStrings);
-    const v = decodeCell(compositeItemToCell(vRaw, rawStrings), valType, rawStrings);
+    const k = decodeCell(compositeItemToCell(kRaw, rawStrings), keyType, rawStrings, bigIntUInt64);
+    const v = decodeCell(compositeItemToCell(vRaw, rawStrings), valType, rawStrings, bigIntUInt64);
     out.set(k, v);
   }
   return out;
@@ -431,7 +512,8 @@ function decodeMapText(
 function decodeTupleText(
   text: string,
   colType: ColumnType,
-  rawStrings: boolean
+  rawStrings: boolean,
+  bigIntUInt64: boolean
 ): unknown[] | Record<string, unknown> {
   const trimmed = text.trim();
   if (trimmed.length < 2 || trimmed[0] !== "(" || trimmed[trimmed.length - 1] !== ")") {
@@ -446,12 +528,22 @@ function decodeTupleText(
   if (isNamed) {
     const obj: Record<string, unknown> = {};
     for (let i = 0; i < items.length; i++) {
-      obj[tupleTypes[i].name] = decodeCell(compositeItemToCell(items[i], rawStrings), tupleTypes[i], rawStrings);
+      obj[tupleTypes[i].name] = decodeCell(
+        compositeItemToCell(items[i], rawStrings),
+        tupleTypes[i],
+        rawStrings,
+        bigIntUInt64
+      );
     }
     return obj;
   }
   return items.map((item, idx) =>
-    decodeCell(compositeItemToCell(item, rawStrings), tupleTypes[idx] ?? parseColumnType("", "String"), rawStrings)
+    decodeCell(
+      compositeItemToCell(item, rawStrings),
+      tupleTypes[idx] ?? parseColumnType("", "String"),
+      rawStrings,
+      bigIntUInt64
+    )
   );
 }
 

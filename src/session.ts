@@ -2,54 +2,83 @@ import { Batch } from "./batch.js";
 import {
   CoordinatorError,
   ErrorCode,
+  PermissionError,
   createClosedError,
   createInvalidConfigError,
   createSessionBusyError,
 } from "./errors.js";
+import {
+  executeInsert,
+  resolveParamsAndOptions,
+  type Executor,
+  type ExportResultFactory,
+  type InsertData,
+  type InsertOptions,
+  type QueryParams,
+  type RequestOptions,
+} from "./executor.js";
 import { Format, type FormatName } from "./formats.js";
 import type {
   BatchOptions,
   NormalizedConfig,
-  QueryOptions,
   SessionOptions,
   TxOptions,
 } from "./options.js";
-import { Rows } from "./rows.js";
+import {
+  ExecResult,
+  ExportResult,
+  InsertResult,
+  drainWebStream,
+  type ResponseMeta,
+} from "./results.js";
+import { QueryResult } from "./rows.js";
 import {
   bindPositional,
   formatHTTPParam,
-  hasTrailingFormatClause,
+  formatSQLLiteral,
   prepareForFormat,
+  quoteIdentifier,
   stripTrailingSemicolons,
 } from "./sql.js";
-import type {
-  ExecuteRequest,
-  ExecuteResponse,
-  InsertBodyInput,
-  InsertRequest,
-  Transport,
+import {
+  mergeHeadersCaseInsensitive,
+  nowMs,
+  type ExecuteRequest,
+  type ExecuteResponse,
+  type InsertRequest,
+  type InsertResponse,
 } from "./transport.js";
 import { runTxWithRetries, startTxOnSession, type Tx } from "./tx.js";
 import { generateRandomUUID } from "./types.js";
 
 const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
-export interface SessionHost {
+export interface SessionHost<TExport extends ExportResult = ExportResult> {
   readonly config: NormalizedConfig;
-  readonly transport: Transport;
   readonly isClosed: boolean;
+  readonly createExportResult: ExportResultFactory<TExport>;
+  dispatchExecute(req: ExecuteRequest): Promise<ExecuteResponse>;
+  dispatchInsert(req: InsertRequest): Promise<InsertResponse>;
+  dispatchCloseSession(
+    sessionID: string,
+    signal?: AbortSignal,
+    headers?: Readonly<Record<string, string>>
+  ): Promise<void>;
 }
 
 /**
  * Stateful server-side CoordinatorDB HTTP session backed by session_id,
  * session_timeout, session_check, session_close, and X-CoordinatorDB-In-Transaction.
  *
- * Preserves USE <database>, SET settings, temporary tables, PREPARE/EXECUTE/DEALLOCATE,
- * and interactive MVCC transactions across sequential HTTP requests.
+ * Implements the unified 5-method Executor interface (`query`, `exec`, `insert`,
+ * `batch`, `export`) plus nested transactions (`transaction`, `beginTransaction`)
+ * and session-state helpers (`useDatabase`, `set`, `prepare`, `executePrepared`,
+ * `deallocate`, `close`).
  */
-export class Session {
-  private readonly host: SessionHost;
+export class Session<TExport extends ExportResult = ExportResult> implements Executor<TExport> {
   readonly id: string;
+
+  private readonly host: SessionHost<TExport>;
   private readonly timeoutSec: number;
   private readonly initialDB: string;
   private readonly readOnly: boolean;
@@ -61,7 +90,7 @@ export class Session {
   private activeCloser: (() => Promise<void>) | null = null;
   private closed = false;
 
-  constructor(host: SessionHost, opts: SessionOptions = {}) {
+  constructor(host: SessionHost<TExport>, opts: SessionOptions = {}) {
     this.host = host;
 
     const id = (opts.id ?? "").trim() || generateRandomUUID();
@@ -87,125 +116,108 @@ export class Session {
     return this.inTx;
   }
 
-  /** Executes a SQL statement without returning a result set inside this session. */
-  async exec(sql: string, opts: QueryOptions = {}): Promise<void> {
-    const { resp, release } = await this.executeRaw(sql, "", opts, false);
+  /** Reports whether this session (or its underlying client) has been closed. */
+  get isClosed(): boolean {
+    return this.closed || this.host.isClosed;
+  }
+
+  /** Executes a result-producing SQL query and returns a lazy O(1)-memory QueryResult<T>. */
+  async query<T = Record<string, unknown>>(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<T>> {
+    const { resp, release, resolvedOpts } = await this.executeRaw(
+      sql,
+      Format.TSVWithNamesAndTypes,
+      params,
+      options
+    );
+    const meta: ResponseMeta = {
+      endpoint: resp.endpoint,
+      durationMs: resp.durationMs,
+      httpStatus: resp.statusCode,
+      inTransaction: resp.inTransaction,
+    };
+    const result = await QueryResult.create<T>(resp.body, resp.contentType, {
+      rawStrings: resolvedOpts.rawStrings ?? this.host.config.rawStrings,
+      bigIntUInt64: resolvedOpts.bigIntUInt64,
+      meta,
+      onClose: release,
+    });
+    this.activeCloser = () => result.close();
+    return result;
+  }
+
+  /** Executes a DDL/DML/control statement (draining body to surface mid-stream errors). */
+  async exec(
+    sql: string,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<ExecResult> {
+    const startedAt = nowMs();
+    const { resp, release } = await this.executeRaw(sql, "", params, options);
     try {
       await drainWebStream(resp.body);
+      const durationMs = Math.max(resp.durationMs, nowMs() - startedAt);
+      return new ExecResult({
+        endpoint: resp.endpoint,
+        durationMs,
+        httpStatus: resp.statusCode,
+        inTransaction: resp.inTransaction,
+      });
     } finally {
       release();
     }
   }
 
-  /** Executes a SQL query inside this session and returns a streaming Rows<T> cursor. */
-  async query<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<Rows<T>> {
-    if (opts.format && opts.format !== Format.TSVWithNamesAndTypes) {
-      throw new Error(
-        `coordinatordb: query() requires ${Format.TSVWithNamesAndTypes} (got format=${JSON.stringify(opts.format)}); use exportStream() for other formats`
-      );
+  /** Inserts row arrays/iterables or raw formatted bytes/streams into table. */
+  async insert(
+    table: string,
+    data: InsertData,
+    options: InsertOptions = {}
+  ): Promise<InsertResult> {
+    if (this.isClosed) {
+      throw createClosedError("Session");
     }
-    const { resp, release } = await this.executeRaw(sql, Format.TSVWithNamesAndTypes, opts, true);
-    const rows = await Rows.create<T>(resp.body, resp.contentType, {
-      rawStrings: opts.rawStrings,
-      onClose: release,
-    });
-    this.activeCloser = () => rows.close();
-    return rows;
-  }
-
-  /** Executes a query and returns all rows as an array. */
-  async queryAll<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T[]> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.toArray();
-  }
-
-  /** Executes a query expecting exactly one row (throws NO_ROWS / TOO_MANY_ROWS otherwise). */
-  async queryOne<T = Record<string, unknown>>(sql: string, opts: QueryOptions = {}): Promise<T> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.one();
-  }
-
-  /** Executes a query expecting zero or one row (returns null on zero rows). */
-  async queryMaybeOne<T = Record<string, unknown>>(
-    sql: string,
-    opts: QueryOptions = {}
-  ): Promise<T | null> {
-    const rows = await this.query<T>(sql, opts);
-    return rows.maybeOne();
-  }
-
-  /** Executes a single-column single-row scalar query (e.g. SELECT count() FROM tbl). */
-  async queryScalar<S = unknown>(sql: string, opts: QueryOptions = {}): Promise<S> {
-    const rows = await this.query(sql, opts);
-    return rows.scalar<S>();
-  }
-
-  /** Exports query results in any of the 22 CoordinatorDB formats as a ReadableStream<Uint8Array>. */
-  async exportStream(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<ReadableStream<Uint8Array>> {
-    if (!format) {
-      throw new Error("coordinatordb: exportStream requires a non-empty format");
-    }
-    const { resp, release } = await this.executeRaw(sql, format, opts, true);
-    const stream = wrapSessionStream(resp.body, release);
-    this.activeCloser = () => stream.cancel().catch(() => {});
-    return stream;
-  }
-
-  /** Exports query results in any CoordinatorDB format and collects the bytes into a Uint8Array. */
-  async exportBytes(
-    sql: string,
-    format: FormatName,
-    opts: QueryOptions = {}
-  ): Promise<Uint8Array> {
-    const stream = await this.exportStream(sql, format, opts);
-    return collectWebStream(stream);
-  }
-
-  /** Streams pre-formatted rows (JSONLines, Parquet, CSV, etc.) into CoordinatorDB inside this session. */
-  async insertStream(
-    insertSQL: string,
-    format: FormatName,
-    body: InsertBodyInput,
-    opts: QueryOptions = {}
-  ): Promise<void> {
-    if (!format) {
-      throw new Error("coordinatordb: insertStream requires a non-empty format");
-    }
-    const effectiveRO = opts.readOnly ?? this.readOnly;
+    const effectiveRO = options.readOnly ?? this.readOnly;
     if (effectiveRO) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot execute INSERT on a read-only session",
         httpStatus: 403,
       });
     }
-    let prefix = stripTrailingSemicolons(insertSQL).trim();
-    if (!hasTrailingFormatClause(prefix)) {
-      prefix = `${prefix} FORMAT ${format}`;
-    }
-    await this.submitInsert({
-      database: opts.database ?? "",
-      query: prefix,
-      params: formatParamsRecord(opts.params),
-      headers: opts.headers,
-      body,
-      timeoutMs: opts.timeoutMs ?? 0,
-      signal: opts.signal,
-    });
+    return executeInsert(
+      {
+        defaultEndpoint: this.host.config.endpoints[0]?.baseURL ?? "",
+        submitRaw: (queryPrefix, body, opts) =>
+          this.submitInsertInternal({
+            database: opts.database ?? "",
+            query: queryPrefix,
+            params: formatParamsRecord(opts.params),
+            headers: opts.headers,
+            body,
+            timeoutMs:
+              opts.timeoutMs !== undefined ? opts.timeoutMs : this.host.config.queryTimeoutMs,
+            signal: opts.signal,
+          }),
+        createBatch: (target, batchOpts) => this.batch(target, batchOpts),
+      },
+      table,
+      data,
+      options
+    );
   }
 
-  /** Starts a streaming batch insert participating in this session (and any active transaction). */
-  prepareBatch(insertSQL: string, opts: BatchOptions = {}): Batch {
-    if (this.closed || this.host.isClosed) {
+  /** Opens an O(1)-memory streaming Batch targeting a table name or INSERT INTO statement. */
+  batch(target: string, opts: BatchOptions = {}): Batch {
+    if (this.isClosed) {
       throw createClosedError("Session");
     }
     if (this.readOnly) {
-      throw new CoordinatorError({
+      throw new PermissionError({
         code: ErrorCode.ReadOnly,
         errorName: "READ_ONLY",
         message: "Cannot prepare batch INSERT on a read-only session",
@@ -215,22 +227,120 @@ export class Session {
     return new Batch(
       {
         defaultDatabase: "",
-        submitInsert: (req) => this.submitInsert(req),
+        defaultEndpoint: this.host.config.endpoints[0]?.baseURL ?? "",
+        defaultTimeoutMs: this.host.config.queryTimeoutMs,
+        submitInsert: (req) => this.submitInsertInternal(req),
       },
-      insertSQL,
+      target,
       opts
     );
   }
 
-  /** Starts an interactive MVCC transaction on this session (keeps session open after commit/rollback). */
-  async beginTx(opts: TxOptions = {}): Promise<Tx> {
+  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats without buffering. */
+  async export(
+    sql: string,
+    format: FormatName,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<TExport> {
+    if (!format) {
+      throw createInvalidConfigError("export() requires a non-empty format");
+    }
+    const { resp, release } = await this.executeRaw(sql, format, params, options);
+    const stream = wrapSessionStream(resp.body, release);
+    const meta: ResponseMeta = {
+      endpoint: resp.endpoint,
+      durationMs: resp.durationMs,
+      httpStatus: resp.statusCode,
+      inTransaction: resp.inTransaction,
+    };
+    const result = this.host.createExportResult({
+      body: stream,
+      format,
+      contentType: resp.contentType,
+      meta,
+      onClose: release,
+    });
+    this.activeCloser = () => result.close();
+    return result;
+  }
+
+  /** Starts a manual interactive MVCC transaction borrowing this session. */
+  async beginTransaction(opts: TxOptions = {}): Promise<Tx<TExport>> {
+    if (this.isClosed) {
+      throw createClosedError("Session");
+    }
     const readOnly = opts.readOnly ?? this.readOnly;
     return startTxOnSession(this, false, readOnly, opts);
   }
 
-  /** Runs fn inside an interactive MVCC transaction on this session (supports maxRetries on conflict). */
-  async tx<R>(fn: (tx: Tx) => Promise<R>, opts: TxOptions = {}): Promise<R> {
-    return runTxWithRetries(opts, () => this.beginTx(opts), fn);
+  /**
+   * Runs fn inside an interactive MVCC transaction borrowing this session,
+   * committing on normal completion, rolling back on error, and optionally retrying
+   * from BEGIN on TransactionConflictError when options.retries > 0.
+   */
+  transaction<R>(
+    fn: (tx: Tx<TExport>) => Promise<R>,
+    options: TxOptions = {}
+  ): Promise<R> {
+    if (this.isClosed) {
+      return Promise.reject(createClosedError("Session"));
+    }
+    return runTxWithRetries(options, () => this.beginTransaction(options), fn);
+  }
+
+  /** Switches the session's active default database ("USE <quoted_db>"). */
+  async useDatabase(db: string, options?: RequestOptions): Promise<ExecResult> {
+    if (!db || !db.trim()) {
+      throw createInvalidConfigError("database name cannot be empty");
+    }
+    return this.exec(`USE ${quoteIdentifier(db)}`, undefined, options);
+  }
+
+  /** Sets a session-scoped setting ("SET <quoted_setting> = <sql_literal>"). */
+  async set(setting: string, value: unknown, options?: RequestOptions): Promise<ExecResult> {
+    if (!setting || !setting.trim()) {
+      throw createInvalidConfigError("setting name cannot be empty");
+    }
+    return this.exec(
+      `SET ${quoteIdentifier(setting)} = ${formatSQLLiteral(value)}`,
+      undefined,
+      options
+    );
+  }
+
+  /** Prepares a named server-side SQL statement ("PREPARE <quoted_name> AS <sql>"). */
+  async prepare(name: string, sql: string, options?: RequestOptions): Promise<ExecResult> {
+    if (!name || !name.trim()) {
+      throw createInvalidConfigError("prepared statement name cannot be empty");
+    }
+    const cleanSQL = stripTrailingSemicolons(sql).trim();
+    if (!cleanSQL) {
+      throw createInvalidConfigError("prepared statement SQL cannot be empty");
+    }
+    return this.exec(`PREPARE ${quoteIdentifier(name)} AS ${cleanSQL}`, undefined, options);
+  }
+
+  /** Executes a named prepared statement ("EXECUTE <quoted_name>[(args...)]"). */
+  async executePrepared<T = Record<string, unknown>>(
+    name: string,
+    args?: readonly unknown[],
+    options?: RequestOptions
+  ): Promise<QueryResult<T>> {
+    if (!name || !name.trim()) {
+      throw createInvalidConfigError("prepared statement name cannot be empty");
+    }
+    const argList =
+      args && args.length > 0 ? `(${args.map((a) => formatSQLLiteral(a)).join(", ")})` : "";
+    return this.query<T>(`EXECUTE ${quoteIdentifier(name)}${argList}`, undefined, options);
+  }
+
+  /** Deallocates a named prepared statement ("DEALLOCATE PREPARE <quoted_name>"). */
+  async deallocate(name: string, options?: RequestOptions): Promise<ExecResult> {
+    if (!name || !name.trim()) {
+      throw createInvalidConfigError("prepared statement name cannot be empty");
+    }
+    return this.exec(`DEALLOCATE PREPARE ${quoteIdentifier(name)}`, undefined, options);
   }
 
   /** Explicitly closes the server-side HTTP session (POST /?session_id=...&session_close=1). */
@@ -248,51 +358,47 @@ export class Session {
     if (!wasEstablished || this.host.isClosed) {
       return;
     }
-    await this.host.transport.closeSession(this.id, signal, this.headers);
+    await this.host.dispatchCloseSession(this.id, signal, this.headers);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 
-  /** @internal */
   private async executeRaw(
     sql: string,
     fixedFormat: FormatName | "",
-    opts: QueryOptions,
-    lockFormat: boolean
-  ): Promise<{ resp: ExecuteResponse; release: () => void }> {
-    if (this.closed || this.host.isClosed) {
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<{ resp: ExecuteResponse; release: () => void; resolvedOpts: RequestOptions }> {
+    if (this.isClosed) {
       throw createClosedError("Session");
     }
     if (this.activeStream) {
       throw createSessionBusyError();
     }
 
-    const boundSQL = bindPositional(sql, opts.args);
-    const fmt = lockFormat ? fixedFormat : opts.format ?? fixedFormat;
-    const preparedSQL = prepareForFormat(boundSQL, fmt);
-    const params = formatParamsRecord(opts.params);
+    const { args, namedParams, options: opts } = resolveParamsAndOptions(params, options);
+    const boundSQL = bindPositional(sql, args);
+    const preparedSQL = prepareForFormat(boundSQL, fixedFormat);
+    const formattedParams = formatParamsRecord(namedParams);
 
     const sessionCheck = this.established;
     const db = opts.database || (!sessionCheck ? this.initialDB : "");
     const effectiveRO = opts.readOnly ?? this.readOnly;
-    // Enforce read-only mode via HTTP GET on read-only sessions (Tx explicitly
-    // passes readOnly: false for BEGIN READ ONLY / COMMIT / ROLLBACK / SAVEPOINT).
-    const useGet = effectiveRO;
 
     const req: ExecuteRequest = {
       database: db,
       sql: preparedSQL,
-      params,
-      headers: mergeHeaders(this.headers, opts.headers),
+      params: formattedParams,
+      headers: mergeHeadersCaseInsensitive(this.headers, opts.headers),
       session: {
         id: this.id,
         timeoutSec: this.timeoutSec,
         check: sessionCheck,
       },
-      readOnly: useGet,
-      timeoutMs: opts.timeoutMs ?? 0,
+      readOnly: effectiveRO,
+      timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : this.host.config.queryTimeoutMs,
       signal: opts.signal,
     };
 
@@ -308,7 +414,7 @@ export class Session {
 
     let resp: ExecuteResponse;
     try {
-      resp = await this.host.transport.execute(req);
+      resp = await this.host.dispatchExecute(req);
     } catch (err) {
       release();
       if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
@@ -323,12 +429,11 @@ export class Session {
       this.inTx = resp.inTransaction;
     }
 
-    return { resp, release };
+    return { resp, release, resolvedOpts: opts };
   }
 
-  /** @internal */
-  async submitInsert(req: InsertRequest): Promise<void> {
-    if (this.closed || this.host.isClosed) {
+  private async submitInsertInternal(req: InsertRequest): Promise<InsertResponse> {
+    if (this.isClosed) {
       throw createClosedError("Session");
     }
     if (this.activeStream) {
@@ -340,7 +445,8 @@ export class Session {
     const wrapped: InsertRequest = {
       ...req,
       database: db,
-      headers: mergeHeaders(this.headers, req.headers),
+      headers: mergeHeadersCaseInsensitive(this.headers, req.headers),
+      timeoutMs: req.timeoutMs !== undefined ? req.timeoutMs : this.host.config.queryTimeoutMs,
       session: {
         id: this.id,
         timeoutSec: this.timeoutSec,
@@ -349,8 +455,9 @@ export class Session {
     };
 
     this.activeStream = true;
+    let resp: InsertResponse;
     try {
-      await this.host.transport.insert(wrapped);
+      resp = await this.host.dispatchInsert(wrapped);
     } catch (err) {
       if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
         this.established = true;
@@ -361,6 +468,10 @@ export class Session {
       this.activeStream = false;
     }
     this.established = true;
+    if (resp.inTransaction !== undefined) {
+      this.inTx = resp.inTransaction;
+    }
+    return resp;
   }
 }
 
@@ -373,56 +484,9 @@ export function formatParamsRecord(
   const out: Record<string, string> = {};
   for (const k of keys) {
     if (!k.trim()) {
-      throw new Error("coordinatordb: named parameter key cannot be empty");
+      throw createInvalidConfigError("named parameter key cannot be empty");
     }
     out[k] = formatHTTPParam(params[k]);
-  }
-  return out;
-}
-
-export function mergeHeaders(
-  base?: Readonly<Record<string, string>>,
-  override?: Readonly<Record<string, string>>
-): Record<string, string> | undefined {
-  if (!base && !override) return undefined;
-  if (!base) return override ? { ...override } : undefined;
-  if (!override) return { ...base };
-  return { ...base, ...override };
-}
-
-export async function drainWebStream(stream: ReadableStream<Uint8Array>): Promise<void> {
-  const reader = stream.getReader();
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-export async function collectWebStream(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      if (next.value && next.value.length > 0) {
-        chunks.push(next.value);
-        total += next.value.length;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
   }
   return out;
 }

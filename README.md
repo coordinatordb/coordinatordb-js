@@ -16,7 +16,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
 </p>
 
-The JavaScript and TypeScript client (`@coordinatordb/client`) for CoordinatorDB. It has no runtime dependencies, ships dual ESM and CommonJS builds with TypeScript declarations, and connects over CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api).
+The official zero-dependency JavaScript and TypeScript client (`@coordinatordb/client`) for CoordinatorDB. Designed around an immutable scoped client (`with*`) and 5 short direct methods (`query`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx`. Ships dual ESM + CommonJS builds with TypeScript declarations and a pure Web/Edge `/web` entrypoint with zero `node:*` imports.
 
 ## Installation
 
@@ -33,27 +33,17 @@ npm install github:coordinatordb/coordinatordb-js
 ## Quick Start
 
 ```ts
-import { Decimal, open } from "@coordinatordb/client";
+import { connect, Decimal, Format } from "@coordinatordb/client";
 
-interface KindSummary {
-  kind: string;
-  rows: bigint;
-  total: Decimal;
-}
-
-const client = open({
-  addr: "127.0.0.1:24702",
-  database: "default",
-  auth: { username: "analyst", password: "secret" },
-  connectTimeoutMs: 5_000,
-  queryTimeoutMs: 30_000,
-});
+const db = connect("coordinatordb://analyst:secret@127.0.0.1:24702/default");
 
 try {
-  const ping = await client.ping();
-  console.log(`Connected to ${ping.endpoint} (${ping.message}, ${ping.latencyMs.toFixed(1)}ms)`);
+  // 1. Health & version
+  const ping = await db.ping();
+  console.log(`Connected to ${ping.endpoint} (${await db.version()}, ${ping.latencyMs.toFixed(1)}ms)`);
 
-  await client.exec(`
+  // 2. Execute DDL
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS events (
       id UInt64,
       kind String,
@@ -61,121 +51,247 @@ try {
     ) ORDER BY (kind, id)
   `);
 
-  // Stream 10,000 rows in O(1) memory
-  const batch = client.prepareBatch("INSERT INTO events (id, kind, amount)", {
-    batchSize: 5_000,
-  });
-  for (let i = 1; i <= 10_000; i++) {
+  // 3. Insert rows or stream 10,000 rows in O(1) memory
+  await db.insert("events", [
+    { id: 1, kind: "signup", amount: Decimal.parse("0.00") },
+  ]);
+
+  const batch = db.batch("events", { columns: ["id", "kind", "amount"], batchSize: 5_000 });
+  for (let i = 2; i <= 10_000; i++) {
     await batch.append(i, "purchase", Decimal.parse("19.99"));
   }
-  await batch.send();
+  const inserted = await batch.send();
+  console.log(`Inserted ${inserted.rowsSent} rows in ${inserted.batches} batch(es)`);
 
-  // Query with HTTP bind parameters and read-only enforcement
-  const summaries = await client.queryAll<KindSummary>(
-    `SELECT kind, count() AS rows, sum(amount) AS total
-     FROM events
-     WHERE amount >= {min:Decimal(12, 2)}
-     GROUP BY kind
-     ORDER BY kind`,
-    {
-      params: { min: Decimal.parse("10.00") },
-      readOnly: true,
-    }
+  // 4. Immutable scoped client sharing the SAME connection pool (no per-call options clutter!)
+  const analytics = db.withDatabase("default").withReadOnly().withTimeout(5_000);
+
+  const rows = await (
+    await analytics.query<{ kind: string; rows: bigint; total: Decimal }>(
+      "SELECT kind, count() AS rows, sum(amount) AS total FROM events WHERE kind = ? GROUP BY kind",
+      ["purchase"]
+    )
+  ).all();
+  console.log(rows);
+
+  // 5. Stream Parquet export directly to disk (Node.js)
+  const exported = await analytics.export("SELECT * FROM events ORDER BY id", Format.Parquet);
+  await exported.saveTo("/tmp/events.parquet");
+
+  // 6. Interactive MVCC transaction with savepoints & automatic conflict retries
+  await db.transaction(
+    async (tx) => {
+      await tx.exec("INSERT INTO events VALUES (?, ?, ?)", [10_001, "refund", Decimal.parse("-19.99")]);
+      await tx.savepoint("audit", async (sp) => {
+        const total = await (await sp.query("SELECT count() FROM events")).scalar<bigint>();
+        await sp.exec("INSERT INTO events VALUES (?, ?, ?)", [total + 1n, "audit", Decimal.parse("0.00")]);
+      });
+    },
+    { retries: 3 }
   );
-  for (const s of summaries) {
-    console.log(`${s.kind}: ${s.rows} rows, total=${s.total}`);
-  }
+
+  // 7. Scoped stateful session (auto-closes via session_close=1 in finally)
+  const answer = await db.session(async (sess) => {
+    await sess.set("max_query_time", 30);
+    await sess.prepare("add_nums", "SELECT $1 + $2 AS total");
+    const total = await (await sess.executePrepared("add_nums", [19, 23])).scalar<number>();
+    await sess.deallocate("add_nums");
+    return total;
+  });
+  console.log("Prepared result:", answer);
 } finally {
-  await client.close();
+  await db.close();
 }
 ```
+
+---
+
+## Unified `Executor` Interface
+
+`Client`, `Session`, and `Tx` all implement the exact same 5-method `Executor` interface so application and repository code works identically statelessly, in a stateful session, or inside an ACID transaction:
+
+| Method | Return Type | Purpose |
+| --- | --- | --- |
+| `query<T>(sql, params?, options?)` | `Promise<QueryResult<T>>` | Lazy O(1) streaming cursor (`for await`, `all`, `one`, `first`, `scalar`, `column`, `columns`, `columnTypes`, `meta`, `close`) |
+| `exec(sql, params?, options?)` | `Promise<ExecResult>` | Execute DDL/DML/control SQL (drains body to catch mid-stream HTTP 200 errors) |
+| `insert(table, data, options?)` | `Promise<InsertResult>` | Stream row arrays/iterables (`Format.SQLValues` default) OR raw bytes/streams (`Parquet`, `JSONLines`, `CSV`, `ArrowStream`, `XLSX`, etc.) |
+| `batch(target, options?)` | `Batch` | O(1)-memory chunked batch builder (`append`, `appendObject`, `flush`, `send`, `abort`, `rowsSent`) |
+| `export(sql, format, params?, options?)` | `Promise<ExportResult>` | Stream any of the 23 formats (`stream`, `bytes`, `writeTo`, `saveTo` *(Node only)*, `meta`, `close`) |
+
+```ts
+import type { Executor } from "@coordinatordb/client";
+
+async function countByKind(ex: Executor, kind: string): Promise<bigint> {
+  const res = await ex.query("SELECT count() FROM events WHERE kind = ?", [kind]);
+  return res.scalar<bigint>();
+}
+```
+
+### Parameter Auto-Detection
+
+`query()`, `exec()`, and `export()` inspect `params` automatically:
+- **Array** (`["purchase", 10]`) → positional `?` placeholders formatted as safe CoordinatorDB SQL literals.
+- **Plain object** (`{ min: 10 }`) → HTTP `param_<name>` named parameters (`{min:UInt64}`, `:min`, `@min`).
+- Mix both in one query via `options.args` and `options.params`.
+
+### Rich Result Objects & `ResponseMeta`
+
+- **`QueryResult<T>`** — lazy O(1) streaming cursor (`for await (const row of res)`) plus collectors that automatically close the stream: `all()`, `one()`, `first()`, `scalar()`, `column(nameOrIdx)`, `columns()`, `columnTypes()`, `meta()`, `close()`.
+- **`ExecResult`** — `endpoint`, `durationMs`, `httpStatus`, `inTransaction`, `meta()`.
+- **`InsertResult`** — `rowsSent`, `batches`, `endpoint`, `durationMs`, `meta()`.
+- **`ExportResult`** — `stream()`, `bytes()`, `writeTo(WritableStream)`, `saveTo(path)` *(Node.js only)*, `meta()`, `close()`.
+- **`PingResult`** — `ok`, `message`, `latencyMs`, `endpoint`.
+
+---
+
+## Immutable Scoped Clones (`with*`) & Hooks
+
+Every `with*` modifier returns a new immutable `Client` sharing the **same underlying HTTP transport / connection pool** (non-owning `close()` on clones never tears down the root pool):
+
+```ts
+const analytics = db
+  .withDatabase("analytics")
+  .withReadOnly()
+  .withTimeout(15_000)
+  .withHeader("X-Request-Id", "req-42")
+  .withRawStrings() // decode String/FixedString as lossless Uint8Array
+  .withHook({
+    onBeforeRequest: (ev) => console.log("->", ev.method, ev.endpoint, ev.database),
+    onAfterResponse: (ev) => console.log("<-", ev.httpStatus, `${ev.durationMs.toFixed(1)}ms`),
+    onError: (ev) => console.error("!!", ev.error),
+  });
+
+const payload = await (await analytics.query("SELECT blob FROM files LIMIT 1")).scalar<Uint8Array>();
+
+// Non-owning close: closes only the clone without tearing down db's pool
+await analytics.close();
+```
+
+Available modifiers: `withDatabase(db)`, `withReadOnly(ro = true)`, `withTimeout(ms)`, `withHeaders(headers)`, `withHeader(name, value)`, `withHook(hook)`, `withRawStrings(raw = true)`.
 
 ---
 
 ## Browsers, Workers, Bun, and Deno
 
 ```ts
-import { open } from "@coordinatordb/client/web";
+import { connect, Format } from "@coordinatordb/client/web";
 
-const client = open({
+const db = connect({
   addr: "https://db.example.com",
   database: "analytics",
   auth: { username: "analyst", password: "secret" },
   readOnly: true,
 });
 
-const version = await client.serverVersion();
+const ping = await db.ping();
+const version = await db.version();
+const exp = await db.export("SELECT * FROM events LIMIT 100", Format.JSONLines);
+const bytes = await exp.bytes();
 ```
 
-In browser environments, `ping()` probes `GET /` (which returns CORS headers) rather than `GET /ping`.
+The `/web` entrypoint contains **zero `node:*` imports**, omits filesystem-only `ExportResult.saveTo()`, and runs on Fetch + Web Streams. In browser/Worker environments, `ping()` probes `GET /` (which returns CORS headers) rather than `GET /ping`.
 
 ---
 
-## Export and Import
+## Streaming Export & Import (23 Formats)
 
 ```ts
-import { Format } from "@coordinatordb/client";
+import * as fs from "node:fs";
+import { Decimal, Format } from "@coordinatordb/client";
 
-// Export to a Web ReadableStream<Uint8Array> or Uint8Array
-const parquetStream = await client.exportStream(
-  "SELECT * FROM events ORDER BY id",
-  Format.Parquet,
-  { readOnly: true }
-);
-const parquetBytes = await client.exportBytes(
-  "SELECT * FROM events ORDER BY id",
-  Format.Parquet,
-  { readOnly: true }
-);
+// Insert row objects, arrays, sync/async generators, or raw formatted streams
+await db.insert("events", [
+  { id: 1, kind: "signup", amount: Decimal.parse("0.00") },
+]);
 
-// Stream a ReadableStream<Uint8Array> or Uint8Array into a table
-await client.insertStream(
-  "INSERT INTO events",
-  Format.JSONLines,
-  jsonlReadableStream
-);
+// Node.js O(1)-memory Parquet file export & import
+const exp = await db.export("SELECT * FROM events", Format.Parquet);
+await exp.saveTo("/tmp/events.parquet");
+await db.insert("events_copy", fs.createReadStream("/tmp/events.parquet"), {
+  format: Format.Parquet,
+});
+
+// Universal Web WritableStream / ReadableStream
+const exp2 = await db.export("SELECT * FROM events", Format.JSONLines);
+await exp2.writeTo(myWritableStream);
+await db.insert("events", jsonlReadableStream, { format: Format.JSONLines });
 ```
 
-## Sessions and Transactions
+---
+
+## Sessions, Transactions & Savepoints
 
 ```ts
-// Interactive MVCC transaction with savepoints and conflict retries
-await client.tx(
-  async (tx) => {
-    await tx.exec("INSERT INTO events VALUES (?, ?, ?)", {
-      args: [1, "purchase", Decimal.parse("49.50")],
+// Scoped stateful session (auto-closes via session_close=1 in finally)
+await db.session(
+  async (sess) => {
+    await sess.useDatabase("analytics");
+    await sess.set("max_query_time", 30);
+    await sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)");
+    await sess.insert("scratch", [[1], [2]]);
+
+    // Nested transaction borrowing this session
+    await sess.transaction(async (tx) => {
+      await tx.insert("events", [[42, "session_tx", Decimal.parse("5.00")]]);
     });
-    const cnt = await tx.queryScalar<bigint>("SELECT count() FROM events");
-    await tx.savepoint("sp1");
-    await tx.exec("INSERT INTO audit_log VALUES (?, ?)", { args: [cnt, "created"] });
-    await tx.releaseSavepoint("sp1");
   },
-  { maxRetries: 3 }
+  { timeoutSec: 60 }
 );
 
-// Stateful session for USE <db>, TEMP TABLE, SET, and PREPARE / EXECUTE
-const sess = client.newSession({ timeoutSec: 60 });
+// Manual handles when needed
+const sess = db.openSession({ timeoutSec: 60 });
+const tx = await db.beginTransaction({ readOnly: true });
 try {
-  await sess.exec("USE analytics");
-  await sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)");
+  const count = await (await tx.query("SELECT count() FROM events")).scalar<bigint>();
+  await tx.commit();
+} catch (err) {
+  await tx.rollback();
+  throw err;
 } finally {
   await sess.close();
 }
 ```
 
-## Error Handling
+---
+
+## Typed Error Handling
 
 ```ts
-import { CoordinatorError, ErrorCode, isErrorCode } from "@coordinatordb/client";
+import {
+  AuthenticationError,
+  ClusterFailoverError,
+  ConnectionError,
+  ConstraintViolationError,
+  CoordinatorError,
+  ErrorCode,
+  PermissionError,
+  RateLimitError,
+  SqlError,
+  TransactionConflictError,
+  isErrorCode,
+} from "@coordinatordb/client";
 
 try {
-  await client.exec("SELECT * FROM missing_table");
+  await db.exec("SELECT * FROM missing_table");
 } catch (err) {
-  if (isErrorCode(err, ErrorCode.TooManyParts)) {
-    // Match numeric error codes directly
-  }
-  if (err instanceof CoordinatorError && err.isRetryable()) {
-    console.error(`retryable error [${err.code} ${err.errorName}]: ${err.serverMessage}`);
+  if (err instanceof AuthenticationError) {
+    // 5007/5008 or HTTP 401
+  } else if (err instanceof PermissionError) {
+    // 1017 READ_ONLY, 1106 ACCESS_DENIED, or HTTP 403
+  } else if (err instanceof TransactionConflictError) {
+    // 1110 TRANSACTION_CONFLICT or HTTP 409
+  } else if (err instanceof ConstraintViolationError) {
+    // 4000..4999 (CHECK, UNIQUE, FOREIGN KEY)
+  } else if (err instanceof RateLimitError) {
+    // 1091 TOO_MANY_PARTS, 6000..6999, or HTTP 503/504
+  } else if (err instanceof ClusterFailoverError) {
+    // 5009/5010/5011
+  } else if (err instanceof SqlError) {
+    // Remaining 1000..1999 SQL errors
+  } else if (err instanceof ConnectionError) {
+    console.error(`dialFailed=${err.dialFailed} timedOut=${err.timedOut}`);
+  } else if (err instanceof CoordinatorError && isErrorCode(err, ErrorCode.InternalError)) {
+    console.error(`[${err.code} ${err.errorName}] ${err.serverMessage}`);
   }
 }
 ```
@@ -206,9 +322,11 @@ coordinatordb+https://...
 | `queryTimeoutMs` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (ms or duration such as `1m30s`). |
 | `sessionTimeoutSec` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |
 | `readOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and `BEGIN READ ONLY`. |
+| `rawStrings` | — | `false` | Decode `String`/`FixedString` columns as lossless `Uint8Array`. |
 | `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `clientName` | `client_name` | `coordinatordb-js/<version>` | `User-Agent` recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `hooks` | — | *(none)* | `ClientHooks` (`onBeforeRequest`, `onAfterResponse`, `onError`). |
 | `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
 | `transport` / `wrapTransport` | — | Node HTTP/1.1 or Fetch | Custom or wrapped `Transport` (`createNodeTransport` / `createFetchTransport`). |
 
@@ -220,10 +338,11 @@ coordinatordb+https://...
 | --- | --- |
 | `Bool` | `boolean` |
 | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32` | `number` |
-| `Int64`, `UInt64`, `Int128`, `UInt128`, `Int256`, `UInt256` | `bigint` |
+| `Int64`, `UInt64` | `bigint` (or `number` via `bigIntUInt64: false`) |
+| `Int128`, `UInt128`, `Int256`, `UInt256` | `bigint` |
 | `Float16`, `BFloat16`, `Float32`, `Float64` | `number` (preserves `NaN`, `±Infinity`) |
 | `Decimal(P, S)` | `Decimal` |
-| `String`, `FixedString(N)` | `string` or `Uint8Array` (via `rawStrings: true`) |
+| `String`, `FixedString(N)` | `string` or `Uint8Array` (via `withRawStrings()` or `rawStrings: true`) |
 | `Nullable(T)` | `T \| null` |
 | `Date`, `Date32` | `CoordinatorDate` |
 | `Time`, `Time64(S)` | `string` (`-999:59:59`..`+999:59:59`) |

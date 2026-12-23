@@ -14,10 +14,13 @@ import {
   parseInTransactionHeader,
   shouldFailoverRead,
   shouldFailoverWrite,
+  wrapTransportError,
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type InsertResponse,
+  type PingOptions,
   type PingResult,
   type Transport,
 } from "./transport.js";
@@ -53,14 +56,14 @@ export class FetchTransport implements Transport {
     return this.activeIdx % this.cfg.endpoints.length;
   }
 
-  async ping(signal?: AbortSignal): Promise<PingResult> {
+  async ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult> {
     const start = this.currentIndex();
     const count = this.cfg.endpoints.length;
     let lastErr: unknown;
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal);
+        const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal, opts);
         this.activeIdx = idx;
         return result;
       } catch (err) {
@@ -73,20 +76,32 @@ export class FetchTransport implements Transport {
     throw lastErr;
   }
 
-  private async pingEndpoint(ep: EndpointConfig, callerSignal?: AbortSignal): Promise<PingResult> {
+  private async pingEndpoint(
+    ep: EndpointConfig,
+    callerSignal?: AbortSignal,
+    opts?: PingOptions
+  ): Promise<PingResult> {
     // CoordinatorDB emits CORS headers only on "/" (not "/ping"), so browser
     // runtimes use "/" while non-browser runtimes without auth use "/ping".
-    const endpoint = this.authHeader || isBrowserRuntime() ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
-    const timeoutMs = this.cfg.queryTimeoutMs || this.cfg.connectTimeoutMs;
-    const { signal, cleanup } = createRequestAbort(timeoutMs, callerSignal);
+    const headers = this.buildHeaders(opts?.headers);
+    const hasAuth = hasHeaderCaseInsensitive(headers, "authorization");
+    const endpoint = hasAuth || isBrowserRuntime() ? `${ep.baseURL}/` : `${ep.baseURL}/ping`;
+    const baseTimeout = opts?.timeoutMs !== undefined ? opts.timeoutMs : this.cfg.queryTimeoutMs;
+    const timeoutMs = baseTimeout > 0 ? baseTimeout : this.cfg.connectTimeoutMs;
+    const { signal, cleanup, timedOut } = createRequestAbort(timeoutMs, callerSignal);
     const startedAt = nowMs();
     try {
-      const resp = await this.fetchFn(endpoint, {
-        method: "GET",
-        headers: this.buildHeaders(),
-        redirect: "manual",
-        signal,
-      });
+      let resp: Response;
+      try {
+        resp = await this.fetchFn(endpoint, {
+          method: "GET",
+          headers,
+          redirect: "manual",
+          signal,
+        });
+      } catch (err) {
+        throw wrapTransportError(err, ep.baseURL, timedOut(), callerSignal);
+      }
       if (resp.type === "opaqueredirect") {
         throw parseServerError(302, "HTTP redirect blocked (redirect: manual)");
       }
@@ -161,8 +176,8 @@ export class FetchTransport implements Transport {
   }
 
   private async executeEndpoint(ep: EndpointConfig, req: ExecuteRequest): Promise<ExecuteResponse> {
-    const effectiveTimeout = req.timeoutMs > 0 ? req.timeoutMs : this.cfg.queryTimeoutMs;
-    const { signal, cleanup } = createRequestAbort(effectiveTimeout, req.signal);
+    const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
+    const { signal, cleanup, timedOut } = createRequestAbort(effectiveTimeout, req.signal);
 
     const url = req.readOnly
       ? buildQueryURL(ep, this.cfg, req.database, req.sql, req.params, req.session)
@@ -173,6 +188,7 @@ export class FetchTransport implements Transport {
       headers["Content-Type"] = "text/plain; charset=utf-8";
     }
 
+    const startedAt = nowMs();
     let resp: Response;
     try {
       resp = await this.fetchFn(url, {
@@ -184,7 +200,7 @@ export class FetchTransport implements Transport {
       });
     } catch (err) {
       cleanup();
-      throw err;
+      throw wrapTransportError(err, ep.baseURL, timedOut(), req.signal);
     }
 
     if (resp.type === "opaqueredirect") {
@@ -200,36 +216,38 @@ export class FetchTransport implements Transport {
     }
 
     const rawBody = resp.body ?? new ReadableStream<Uint8Array>({ start(c) { c.close(); } });
-    const wrappedBody = wrapStreamWithCleanup(rawBody, cleanup);
+    const wrappedBody = wrapStreamWithCleanup(rawBody, cleanup, ep.baseURL, timedOut, req.signal);
 
     return {
       body: wrappedBody,
       contentType: resp.headers.get("content-type") ?? "",
       statusCode: resp.status,
+      endpoint: ep.baseURL,
+      durationMs: Math.max(0, nowMs() - startedAt),
       inTransaction,
     };
   }
 
-  async insert(req: InsertRequest): Promise<void> {
+  async insert(req: InsertRequest): Promise<InsertResponse> {
     const count = this.cfg.endpoints.length;
     const replayable = typeof req.body === "string" || req.body instanceof Uint8Array;
 
     if (req.session && req.session.id) {
       const pinned = this.sessionPins.get(req.session.id);
       if (pinned !== undefined) {
-        await this.insertEndpoint(this.cfg.endpoints[pinned], req);
+        const resp = await this.insertEndpoint(this.cfg.endpoints[pinned], req);
         this.sessionPins.touch(req.session.id, req.session.timeoutSec);
-        return;
+        return resp;
       }
       const start = this.currentIndex();
       let lastErr: unknown;
       for (let offset = 0; offset < count; offset++) {
         const idx = (start + offset) % count;
         try {
-          await this.insertEndpoint(this.cfg.endpoints[idx], req);
+          const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
           this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
           this.activeIdx = idx;
-          return;
+          return resp;
         } catch (err) {
           if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
             this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
@@ -254,9 +272,9 @@ export class FetchTransport implements Transport {
     for (let offset = 0; offset < count; offset++) {
       const idx = (start + offset) % count;
       try {
-        await this.insertEndpoint(this.cfg.endpoints[idx], req);
+        const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
         this.activeIdx = idx;
-        return;
+        return resp;
       } catch (err) {
         lastErr = err;
         if (!replayable || offset + 1 >= count || !shouldFailoverWrite(err, req.signal)) {
@@ -267,9 +285,9 @@ export class FetchTransport implements Transport {
     throw lastErr;
   }
 
-  private async insertEndpoint(ep: EndpointConfig, req: InsertRequest): Promise<void> {
-    const effectiveTimeout = req.timeoutMs > 0 ? req.timeoutMs : this.cfg.queryTimeoutMs;
-    const { signal, cleanup } = createRequestAbort(effectiveTimeout, req.signal);
+  private async insertEndpoint(ep: EndpointConfig, req: InsertRequest): Promise<InsertResponse> {
+    const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
+    const { signal, cleanup, timedOut } = createRequestAbort(effectiveTimeout, req.signal);
 
     const url = buildQueryURL(ep, this.cfg, req.database, req.query, req.params, req.session);
     const headers = this.buildHeaders(req.headers);
@@ -287,8 +305,14 @@ export class FetchTransport implements Transport {
       init.duplex = "half";
     }
 
+    const startedAt = nowMs();
     try {
-      const resp = await this.fetchFn(url, init);
+      let resp: Response;
+      try {
+        resp = await this.fetchFn(url, init);
+      } catch (err) {
+        throw wrapTransportError(err, ep.baseURL, timedOut(), req.signal);
+      }
       if (resp.type === "opaqueredirect") {
         throw parseServerError(302, "HTTP redirect blocked (redirect: manual)");
       }
@@ -298,6 +322,12 @@ export class FetchTransport implements Transport {
         throw parseServerError(resp.status, errBody, inTransaction);
       }
       await resp.body?.cancel().catch(() => {});
+      return {
+        statusCode: resp.status,
+        endpoint: ep.baseURL,
+        durationMs: Math.max(0, nowMs() - startedAt),
+        inTransaction,
+      };
     } finally {
       cleanup();
     }
@@ -314,14 +344,19 @@ export class FetchTransport implements Transport {
     const ep = this.cfg.endpoints[idx];
 
     const timeoutMs = Math.min(this.cfg.connectTimeoutMs || 5000, 5000);
-    const { signal, cleanup } = createRequestAbort(timeoutMs, callerSignal);
+    const { signal, cleanup, timedOut } = createRequestAbort(timeoutMs, callerSignal);
     try {
-      const resp = await this.fetchFn(buildCloseSessionURL(ep, sessionID), {
-        method: "POST",
-        headers: this.buildHeaders(extraHeaders),
-        redirect: "manual",
-        signal,
-      });
+      let resp: Response;
+      try {
+        resp = await this.fetchFn(buildCloseSessionURL(ep, sessionID), {
+          method: "POST",
+          headers: this.buildHeaders(extraHeaders),
+          redirect: "manual",
+          signal,
+        });
+      } catch (err) {
+        throw wrapTransportError(err, ep.baseURL, timedOut(), callerSignal);
+      }
       if (resp.type === "opaqueredirect") {
         throw parseServerError(302, "HTTP redirect blocked (redirect: manual)");
       }
@@ -373,13 +408,11 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: st
 function toFetchBody(input: InsertBodyInput): BodyInit {
   if (typeof input === "string") return input;
   if (input instanceof Uint8Array) {
-    // Copy to a plain ArrayBuffer-backed Uint8Array for strict DOM BodyInit typing.
     const copy = new Uint8Array(input.byteLength);
     copy.set(input);
     return copy;
   }
   if (input instanceof ReadableStream) return input;
-  // AsyncIterable<Uint8Array | string> -> ReadableStream<Uint8Array>
   const iterator = input[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -438,7 +471,10 @@ async function readLimitedText(resp: Response, maxBytes = MAX_ERROR_BODY_BYTES):
 
 function wrapStreamWithCleanup(
   inner: ReadableStream<Uint8Array>,
-  cleanup: () => void
+  cleanup: () => void,
+  endpoint: string,
+  timedOut: () => boolean,
+  callerSignal?: AbortSignal
 ): ReadableStream<Uint8Array> {
   const reader = inner.getReader();
   let cleaned = false;
@@ -460,7 +496,7 @@ function wrapStreamWithCleanup(
         controller.enqueue(next.value);
       } catch (err) {
         done();
-        controller.error(err);
+        controller.error(wrapTransportError(err, endpoint, timedOut(), callerSignal, false));
       }
     },
     async cancel(reason) {

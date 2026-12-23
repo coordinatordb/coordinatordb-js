@@ -8,7 +8,21 @@ export type ErrorCategory =
   | "server"
   | "resource_limit";
 
-/** Complete registry of all 145 stable CoordinatorDB engine error codes. */
+/** Canonical v2 server error subtype classification (CLIENT_CONTRACT.md §9.5). */
+export type ServerErrorSubtype =
+  | "authentication"
+  | "permission"
+  | "transaction_conflict"
+  | "constraint_violation"
+  | "rate_limit"
+  | "cluster_failover"
+  | "sql"
+  | "coordinator";
+
+/** Complete error subtype taxonomy across server, transport, and client errors. */
+export type ErrorSubtype = ServerErrorSubtype | "connection" | "client";
+
+/** Complete registry of all 147 stable CoordinatorDB engine error codes. */
 export const ErrorCode = {
   SQLError: 1000,
   SyntaxError: 1001,
@@ -155,6 +169,8 @@ export const ErrorCode = {
   TimeoutExceeded: 6005,
   TooManyRetriesToFetchParts: 6006,
   QueryWasCancelled: 6007,
+  AsyncInsertQueueFull: 6008,
+  AsyncInsertTimeout: 6009,
 } as const;
 
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode] | (number & {});
@@ -305,6 +321,8 @@ const ERROR_CODE_NAMES: ReadonlyMap<number, string> = new Map<number, string>([
   [6005, "TIMEOUT_EXCEEDED"],
   [6006, "TOO_MANY_RETRIES_TO_FETCH_PARTS"],
   [6007, "QUERY_WAS_CANCELLED"],
+  [6008, "ASYNC_INSERT_QUEUE_FULL"],
+  [6009, "ASYNC_INSERT_TIMEOUT"],
 ]);
 
 const RETRYABLE_ERROR_CODES: ReadonlySet<number> = new Set<number>([
@@ -344,6 +362,56 @@ export function errorCodeCategory(code: number): ErrorCategory {
   }
 }
 
+/**
+ * Deterministically classifies a CoordinatorDB server error into its v2 subtype
+ * following the exact 8-tier top-to-bottom precedence in CLIENT_CONTRACT.md §9.5.
+ */
+export function classifyServerError(code: number, httpStatus: number): ServerErrorSubtype {
+  // 1. authentication
+  if (
+    code === ErrorCode.AuthenticationRequired ||
+    code === ErrorCode.AuthenticationFailed ||
+    httpStatus === 401
+  ) {
+    return "authentication";
+  }
+  // 2. permission
+  if (code === ErrorCode.ReadOnly || code === ErrorCode.AccessDenied || httpStatus === 403) {
+    return "permission";
+  }
+  // 3. transaction_conflict
+  if (code === ErrorCode.TransactionConflict || httpStatus === 409) {
+    return "transaction_conflict";
+  }
+  // 4. constraint_violation
+  if (code >= 4000 && code <= 4999) {
+    return "constraint_violation";
+  }
+  // 5. rate_limit
+  if (
+    code === ErrorCode.TooManyParts ||
+    (code >= 6000 && code <= 6999) ||
+    httpStatus === 503 ||
+    httpStatus === 504
+  ) {
+    return "rate_limit";
+  }
+  // 6. cluster_failover
+  if (
+    code === ErrorCode.NoMetastoreQuorum ||
+    code === ErrorCode.NotMetastoreLeader ||
+    code === ErrorCode.ShardFailoverInProgress
+  ) {
+    return "cluster_failover";
+  }
+  // 7. sql
+  if (code >= 1000 && code <= 1999) {
+    return "sql";
+  }
+  // 8. coordinator (catch-all)
+  return "coordinator";
+}
+
 /** Kind of client-side sentinel error thrown by @coordinatordb/client. */
 export type ClientErrorKind =
   | "NO_ROWS"
@@ -353,38 +421,67 @@ export type ClientErrorKind =
   | "SESSION_BUSY";
 
 /** Client-side error (configuration, lifecycle, cursor strictness, or active session stream). */
-export class CoordinatorClientError extends Error {
+export class ClientError extends Error {
   readonly kind: ClientErrorKind;
+  readonly subtype = "client" as const;
 
   constructor(kind: ClientErrorKind, message: string, options?: ErrorOptions) {
     super(message, options);
-    this.name = "CoordinatorClientError";
+    this.name = "ClientError";
     this.kind = kind;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
-export function createNoRowsError(): CoordinatorClientError {
-  return new CoordinatorClientError("NO_ROWS", "coordinatordb: no rows in result set");
+/** Alias for ClientError. */
+export const CoordinatorClientError = ClientError;
+export type CoordinatorClientError = ClientError;
+
+export function createNoRowsError(): ClientError {
+  return new ClientError("NO_ROWS", "coordinatordb: no rows in result set");
 }
 
-export function createTooManyRowsError(): CoordinatorClientError {
-  return new CoordinatorClientError("TOO_MANY_ROWS", "coordinatordb: query returned more than one row");
+export function createTooManyRowsError(): ClientError {
+  return new ClientError("TOO_MANY_ROWS", "coordinatordb: query returned more than one row");
 }
 
-export function createClosedError(resource = "resource"): CoordinatorClientError {
-  return new CoordinatorClientError("CLOSED", `coordinatordb: ${resource} is closed`);
+export function createClosedError(resource = "resource"): ClientError {
+  return new ClientError("CLOSED", `coordinatordb: ${resource} is closed`);
 }
 
-export function createInvalidConfigError(detail: string): CoordinatorClientError {
-  return new CoordinatorClientError("INVALID_CONFIG", `coordinatordb: invalid configuration: ${detail}`);
+export function createInvalidConfigError(detail: string): ClientError {
+  return new ClientError("INVALID_CONFIG", `coordinatordb: invalid configuration: ${detail}`);
 }
 
-export function createSessionBusyError(): CoordinatorClientError {
-  return new CoordinatorClientError(
+export function createSessionBusyError(): ClientError {
+  return new ClientError(
     "SESSION_BUSY",
-    "coordinatordb: session has an open streaming query; close Rows before executing another statement"
+    "coordinatordb: session has an open streaming query; close QueryResult before executing another statement"
   );
+}
+
+export interface ConnectionErrorOptions {
+  dialFailed?: boolean;
+  timedOut?: boolean;
+  endpoint?: string;
+  cause?: unknown;
+}
+
+/** Transport, DNS, TCP/TLS dial, socket timeout, or mid-stream EOF error. */
+export class ConnectionError extends Error {
+  readonly dialFailed: boolean;
+  readonly timedOut: boolean;
+  readonly endpoint?: string;
+  readonly subtype = "connection" as const;
+
+  constructor(message: string, options: ConnectionErrorOptions = {}) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "ConnectionError";
+    this.dialFailed = Boolean(options.dialFailed);
+    this.timedOut = Boolean(options.timedOut);
+    this.endpoint = options.endpoint;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
 }
 
 export interface CoordinatorErrorInit {
@@ -417,7 +514,10 @@ export class CoordinatorError extends Error {
   /** Server's X-CoordinatorDB-In-Transaction header value on session responses. */
   readonly inTransaction?: boolean;
 
-  constructor(init: CoordinatorErrorInit) {
+  /** Canonical v2 server error subtype. */
+  readonly subtype: ServerErrorSubtype;
+
+  constructor(init: CoordinatorErrorInit, subtypeOverride?: ServerErrorSubtype) {
     const code = init.code ?? 0;
     const errorName = init.errorName ?? "";
     const httpStatus = init.httpStatus ?? 0;
@@ -438,6 +538,7 @@ export class CoordinatorError extends Error {
     this.raw = init.raw ?? msg;
     this.httpStatus = httpStatus;
     this.inTransaction = init.inTransaction;
+    this.subtype = subtypeOverride ?? classifyServerError(code, httpStatus);
     Object.setPrototypeOf(this, new.target.prototype);
   }
 
@@ -460,19 +561,78 @@ export class CoordinatorError extends Error {
   }
 }
 
+/** Authentication failure (5007 AUTHENTICATION_REQUIRED, 5008 AUTHENTICATION_FAILED, HTTP 401). */
+export class AuthenticationError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "authentication");
+    this.name = "AuthenticationError";
+  }
+}
+
+/** Permission or read-only denial (1017 READ_ONLY, 1106 ACCESS_DENIED, HTTP 403). */
+export class PermissionError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "permission");
+    this.name = "PermissionError";
+  }
+}
+
+/** MVCC transaction write conflict (1110 TRANSACTION_CONFLICT, HTTP 409). */
+export class TransactionConflictError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "transaction_conflict");
+    this.name = "TransactionConflictError";
+  }
+}
+
+/** Integrity constraint violation (4000..4999: CHECK, UNIQUE, FOREIGN KEY). */
+export class ConstraintViolationError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "constraint_violation");
+    this.name = "ConstraintViolationError";
+  }
+}
+
+/** Rate limit, concurrency limit, or timeout error (1091, 6000..6999, HTTP 503/504). */
+export class RateLimitError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "rate_limit");
+    this.name = "RateLimitError";
+  }
+}
+
+/** Cluster metastore/shard failover error (5009, 5010, 5011). */
+export class ClusterFailoverError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "cluster_failover");
+    this.name = "ClusterFailoverError";
+  }
+}
+
+/** SQL syntax, schema, type, or semantic error (remaining 1000..1999). */
+export class SqlError extends CoordinatorError {
+  constructor(init: CoordinatorErrorInit) {
+    super(init, "sql");
+    this.name = "SqlError";
+  }
+}
+
 /** Reports whether err is a CoordinatorError with the given numeric ErrorCode. */
 export function isErrorCode(err: unknown, code: number): err is CoordinatorError {
   return err instanceof CoordinatorError && err.code === code;
 }
 
-/** Reports whether err is a CoordinatorClientError with the given kind. */
-export function isClientError(err: unknown, kind: ClientErrorKind): err is CoordinatorClientError {
-  return err instanceof CoordinatorClientError && err.kind === kind;
+/** Reports whether err is a ClientError with the given kind. */
+export function isClientError(err: unknown, kind: ClientErrorKind): err is ClientError {
+  return err instanceof ClientError && err.kind === kind;
 }
 
 const ENGINE_ERROR_PATTERN = /CoordinatorDB::Exception\s+\[code=(\d+)\s+name=([A-Z0-9_]+)\]:\s*([\s\S]*)/;
 
-/** Parses a CoordinatorDB HTTP error response body into a structured CoordinatorError. */
+/**
+ * Parses a CoordinatorDB HTTP error response body into the exact typed
+ * CoordinatorError subclass matching CLIENT_CONTRACT.md §9.5.
+ */
 export function parseServerError(
   statusCode: number,
   body: string,
@@ -480,25 +640,47 @@ export function parseServerError(
 ): CoordinatorError {
   const trimmed = body.trim();
   const match = ENGINE_ERROR_PATTERN.exec(trimmed);
+  let init: CoordinatorErrorInit;
   if (match) {
-    const code = Number.parseInt(match[1], 10);
+    const parsedCode = Number.parseInt(match[1], 10);
+    const code = Number.isNaN(parsedCode) ? 0 : parsedCode;
     const errorName = match[2];
     const message = match[3].trim() || `HTTP status ${statusCode}`;
-    return new CoordinatorError({
-      code: Number.isNaN(code) ? 0 : code,
+    init = {
+      code,
       errorName,
       message,
       raw: trimmed,
       httpStatus: statusCode,
       inTransaction,
-    });
+    };
+  } else {
+    init = {
+      code: 0,
+      errorName: "",
+      message: trimmed || `HTTP status ${statusCode}`,
+      raw: trimmed,
+      httpStatus: statusCode,
+      inTransaction,
+    };
   }
-  return new CoordinatorError({
-    code: 0,
-    errorName: "",
-    message: trimmed || `HTTP status ${statusCode}`,
-    raw: trimmed,
-    httpStatus: statusCode,
-    inTransaction,
-  });
+
+  switch (classifyServerError(init.code ?? 0, statusCode)) {
+    case "authentication":
+      return new AuthenticationError(init);
+    case "permission":
+      return new PermissionError(init);
+    case "transaction_conflict":
+      return new TransactionConflictError(init);
+    case "constraint_violation":
+      return new ConstraintViolationError(init);
+    case "rate_limit":
+      return new RateLimitError(init);
+    case "cluster_failover":
+      return new ClusterFailoverError(init);
+    case "sql":
+      return new SqlError(init);
+    case "coordinator":
+      return new CoordinatorError(init, "coordinator");
+  }
 }

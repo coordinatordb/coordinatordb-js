@@ -4,9 +4,16 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
   ALL_FORMATS,
+  AuthenticationError,
+  ClusterFailoverError,
+  ConstraintViolationError,
   CoordinatorDate,
   CoordinatorError,
   Decimal,
+  PermissionError,
+  RateLimitError,
+  SqlError,
+  TransactionConflictError,
   UUID,
   decodeCell,
   errorCodeCategory,
@@ -40,12 +47,12 @@ function loadJSON<T>(filename: string): T {
 }
 
 describe("Shared CoordinatorDB Client Contract Conformance", () => {
-  it("matches all 145 error codes, names, categories, and retryability flags", () => {
+  it("matches all 147 error codes, names, categories, and retryability flags", () => {
     const spec = loadJSON<{
       codes: Array<{ code: number; name: string; category: string; retryable: boolean }>;
     }>("error_codes.json");
 
-    assert.equal(spec.codes.length, 145);
+    assert.equal(spec.codes.length, 147);
     for (const entry of spec.codes) {
       assert.equal(errorCodeName(entry.code), entry.name, `code ${entry.code} name`);
       assert.equal(errorCodeCategory(entry.code), entry.category, `code ${entry.code} category`);
@@ -58,11 +65,12 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
     }
   });
 
-  it("matches all 22 built-in formats and input/output capabilities", () => {
+  it("matches all 23 built-in formats and input/output capabilities", () => {
     const spec = loadJSON<{
       formats: Array<{ name: string; is_input: boolean; is_output: boolean }>;
     }>("formats.json");
 
+    assert.equal(spec.formats.length, 23);
     assert.equal(ALL_FORMATS.length, spec.formats.length);
     for (let i = 0; i < spec.formats.length; i++) {
       const entry = spec.formats[i];
@@ -72,7 +80,7 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
     }
   });
 
-  it("passes all golden conformance vectors (DSN, errors, types, TSV, SQL)", () => {
+  it("passes all golden conformance vectors (DSN, errors, error_subtypes, types, TSV, SQL)", () => {
     const spec = loadJSON<{
       dsn_valid: Array<{
         name: string;
@@ -103,6 +111,13 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
         expected_name: string;
         expected_message: string;
         expected_retryable: boolean;
+      }>;
+      error_subtypes: Array<{
+        http_status: number;
+        body: string;
+        expected_code: number;
+        expected_name: string;
+        expected_subtype: string;
       }>;
       column_types: Array<{
         raw: string;
@@ -176,6 +191,50 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
       assert.equal(err.errorName, tc.expected_name);
       assert.equal(err.serverMessage, tc.expected_message);
       assert.equal(err.isRetryable(), tc.expected_retryable);
+    }
+
+    // Typed server error subclasses (CLIENT_CONTRACT.md §9.5)
+    assert.ok(spec.error_subtypes.length > 0);
+    for (const tc of spec.error_subtypes) {
+      const err = parseServerError(tc.http_status, tc.body);
+      assert.ok(err instanceof CoordinatorError, `base class for ${tc.body}`);
+      assert.equal(err.code, tc.expected_code, `code for ${tc.body}`);
+      assert.equal(err.errorName, tc.expected_name, `name for ${tc.body}`);
+      assert.equal(err.subtype, tc.expected_subtype, `subtype for ${tc.body}`);
+      switch (tc.expected_subtype) {
+        case "authentication":
+          assert.ok(err instanceof AuthenticationError, `expected AuthenticationError: ${tc.body}`);
+          break;
+        case "permission":
+          assert.ok(err instanceof PermissionError, `expected PermissionError: ${tc.body}`);
+          break;
+        case "transaction_conflict":
+          assert.ok(
+            err instanceof TransactionConflictError,
+            `expected TransactionConflictError: ${tc.body}`
+          );
+          break;
+        case "constraint_violation":
+          assert.ok(
+            err instanceof ConstraintViolationError,
+            `expected ConstraintViolationError: ${tc.body}`
+          );
+          break;
+        case "rate_limit":
+          assert.ok(err instanceof RateLimitError, `expected RateLimitError: ${tc.body}`);
+          break;
+        case "cluster_failover":
+          assert.ok(err instanceof ClusterFailoverError, `expected ClusterFailoverError: ${tc.body}`);
+          break;
+        case "sql":
+          assert.ok(err instanceof SqlError, `expected SqlError: ${tc.body}`);
+          break;
+        case "coordinator":
+          assert.equal(err.constructor, CoordinatorError, `expected exact CoordinatorError: ${tc.body}`);
+          break;
+        default:
+          assert.fail(`unhandled expected_subtype ${tc.expected_subtype}`);
+      }
     }
 
     for (const tc of spec.column_types) {

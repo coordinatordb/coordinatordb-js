@@ -1,17 +1,30 @@
 export { VERSION, defaultClientName } from "./version.js";
 export {
+  AuthenticationError,
+  ClientError,
+  ClusterFailoverError,
+  ConnectionError,
+  ConstraintViolationError,
   CoordinatorClientError,
   CoordinatorError,
   ErrorCode,
+  PermissionError,
+  RateLimitError,
+  SqlError,
+  TransactionConflictError,
+  classifyServerError,
   errorCodeCategory,
   errorCodeName,
   isClientError,
   isErrorCode,
   parseServerError,
   type ClientErrorKind,
+  type ConnectionErrorOptions,
   type CoordinatorErrorInit,
   type ErrorCategory,
   type ErrorCodeValue,
+  type ErrorSubtype,
+  type ServerErrorSubtype,
 } from "./errors.js";
 export {
   ALL_FORMATS,
@@ -44,13 +57,34 @@ export {
   type ClientOptions,
   type EndpointConfig,
   type NormalizedConfig,
-  type QueryOptions,
   type RetryPolicy,
   type SessionOptions,
   type TLSOptions,
   type TxIsolationLevel,
   type TxOptions,
 } from "./options.js";
+export {
+  type AfterResponseEvent,
+  type BeforeRequestEvent,
+  type ClientHooks,
+  type ErrorEvent,
+} from "./hooks.js";
+export {
+  ExecResult,
+  ExportResult,
+  InsertResult,
+  type ExportResultInit,
+  type InsertResultInit,
+  type ResponseMeta,
+} from "./results.js";
+export {
+  type Executor,
+  type InsertData,
+  type InsertOptions,
+  type InsertRow,
+  type QueryParams,
+  type RequestOptions,
+} from "./executor.js";
 export {
   bindPositional,
   extractInsertColumnList,
@@ -82,14 +116,15 @@ export {
   type ExecuteResponse,
   type InsertBodyInput,
   type InsertRequest,
+  type InsertResponse,
+  type PingOptions,
   type PingResult,
   type SessionRequestOptions,
   type Transport,
 } from "./transport.js";
 export { createFetchTransport, FetchTransport } from "./transport-fetch.js";
 export { createRetryTransport } from "./retry.js";
-export { Rows, decodeCell, type RowsDecodeOptions } from "./rows.js";
+export { QueryResult, decodeCell, type QueryResultDecodeOptions } from "./rows.js";
 export { Batch } from "./batch.js";
 export { Session } from "./session.js";
 export { Tx } from "./tx.js";
-export { Client } from "./client.js";

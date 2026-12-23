@@ -5,6 +5,8 @@ import {
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertRequest,
+  type InsertResponse,
+  type PingOptions,
   type PingResult,
   type Transport,
 } from "./transport.js";
@@ -30,14 +32,14 @@ class RetryTransport implements Transport {
     private readonly maxBackoffMs: number
   ) {}
 
-  async ping(signal?: AbortSignal): Promise<PingResult> {
+  async ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult> {
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (attempt > 0) {
         await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, signal);
       }
       try {
-        return await this.inner.ping(signal);
+        return await this.inner.ping(signal, opts);
       } catch (err) {
         lastErr = err;
         if (!isRetryableTransportError(err, signal) || attempt === this.maxRetries) {
@@ -70,7 +72,7 @@ class RetryTransport implements Transport {
     throw lastErr;
   }
 
-  insert(req: InsertRequest): Promise<void> {
+  insert(req: InsertRequest): Promise<InsertResponse> {
     // Streaming INSERT bodies cannot be rewound safely.
     return this.inner.insert(req);
   }

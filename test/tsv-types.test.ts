@@ -3,9 +3,10 @@ import { describe, it } from "node:test";
 import {
   CoordinatorDate,
   Decimal,
-  Rows,
+  QueryResult,
   UUID,
   decodeCell,
+  isClientError,
   parseColumnType,
   parseTSVDataLine,
 } from "../src/index.js";
@@ -25,7 +26,7 @@ function streamFromText(text: string): ReadableStream<Uint8Array> {
   });
 }
 
-describe("TSV Parser and Custom Types", () => {
+describe("TSV Parser, QueryResult, and Custom Types", () => {
   it("parses exact escapes, NULL vs literal \\N, and composite strings", () => {
     const colTypes = [
       parseColumnType("id", "UInt64"),
@@ -37,26 +38,62 @@ describe("TSV Parser and Custom Types", () => {
     const cells = parseTSVDataLine(line, colTypes);
 
     assert.equal(decodeCell(cells[0], colTypes[0]), 42n);
+    assert.equal(decodeCell(cells[0], colTypes[0], false, false), 42);
     assert.equal(decodeCell(cells[1], colTypes[1]), "a\tb\nc'd\\N\0e");
     assert.equal(decodeCell(cells[2], colTypes[2]), null);
     assert.deepEqual(decodeCell(cells[3], colTypes[3]), ["it's", "ok"]);
   });
 
-  it("streams long lines (>200 KiB) cleanly", async () => {
+  it("streams long lines (>200 KiB) cleanly via QueryResult.all()", async () => {
     const big = "x".repeat(200 * 1024);
     const input = `col\nString\n${big}\n`;
-    const rows = await Rows.create<{ col: string }>(
+    const res = await QueryResult.create<{ col: string }>(
       streamFromText(input),
-      "text/tab-separated-values; charset=UTF-8; header=present"
+      "text/tab-separated-values; charset=UTF-8; header=present",
+      {
+        meta: { endpoint: "http://127.0.0.1:24702", durationMs: 3.5, httpStatus: 200 },
+      }
     );
-    const all = await rows.toArray();
+    assert.equal(res.meta().endpoint, "http://127.0.0.1:24702");
+    assert.equal(res.meta().httpStatus, 200);
+    const all = await res.all();
     assert.equal(all.length, 1);
     assert.equal(all[0].col.length, big.length);
   });
 
+  it("supports QueryResult.one(), first(), scalar(), column(name|idx), and bigIntUInt64: false", async () => {
+    const ct = "text/tab-separated-values; charset=UTF-8; header=present";
+    const multi = "id\tname\nUInt64\tString\n1\talice\n2\tbob\n3\tcarol\n";
+
+    // first() returns row 1 without throwing TOO_MANY_ROWS
+    const rFirst = await QueryResult.create<{ id: bigint; name: string }>(streamFromText(multi), ct);
+    assert.deepEqual(await rFirst.first(), { id: 1n, name: "alice" });
+
+    // first() on empty result returns null
+    const rEmpty = await QueryResult.create(streamFromText("id\nUInt64\n"), ct);
+    assert.equal(await rEmpty.first(), null);
+
+    // one() throws TOO_MANY_ROWS on >1 rows and NO_ROWS on 0 rows
+    const rMany = await QueryResult.create(streamFromText(multi), ct);
+    await assert.rejects(() => rMany.one(), (err: unknown) => isClientError(err, "TOO_MANY_ROWS"));
+    const rNone = await QueryResult.create(streamFromText("id\nUInt64\n"), ct);
+    await assert.rejects(() => rNone.one(), (err: unknown) => isClientError(err, "NO_ROWS"));
+
+    // column() by name and by 0-based index
+    const rColName = await QueryResult.create(streamFromText(multi), ct);
+    assert.deepEqual(await rColName.column<string>("name"), ["alice", "bob", "carol"]);
+
+    const rColIdx = await QueryResult.create(streamFromText(multi), ct, { bigIntUInt64: false });
+    assert.deepEqual(await rColIdx.column<number>(0), [1, 2, 3]);
+
+    // scalar() returns column 0 of single row
+    const rScalar = await QueryResult.create(streamFromText("cnt\nUInt64\n99\n"), ct);
+    assert.equal(await rScalar.scalar<bigint>(), 99n);
+  });
+
   it("rejects headerless TSV responses", async () => {
     await assert.rejects(
-      () => Rows.create(streamFromText("1\t2.5\n"), "text/tab-separated-values; charset=UTF-8"),
+      () => QueryResult.create(streamFromText("1\t2.5\n"), "text/tab-separated-values; charset=UTF-8"),
       /headerless TSV/
     );
   });

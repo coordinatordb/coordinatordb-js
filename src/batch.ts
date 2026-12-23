@@ -1,6 +1,8 @@
-import { createClosedError } from "./errors.js";
+import { createClosedError, createInvalidConfigError } from "./errors.js";
+import { buildInsertPrefix } from "./executor.js";
 import { Format } from "./formats.js";
 import type { BatchOptions } from "./options.js";
+import { InsertResult, type ResponseMeta } from "./results.js";
 import {
   extractInsertColumnList,
   formatHTTPParam,
@@ -9,14 +11,16 @@ import {
   stripTrailingSemicolons,
   trailingFormatClauseStart,
 } from "./sql.js";
-import type { InsertRequest } from "./transport.js";
+import type { InsertRequest, InsertResponse } from "./transport.js";
 import { escapeTSVBytes } from "./tsv.js";
 
 const UTF8_ENCODER = new TextEncoder();
 
 export interface BatchSubmitter {
   readonly defaultDatabase: string;
-  submitInsert(req: InsertRequest): Promise<void>;
+  readonly defaultEndpoint: string;
+  readonly defaultTimeoutMs?: number;
+  submitInsert(req: InsertRequest): Promise<InsertResponse>;
 }
 
 /**
@@ -30,26 +34,29 @@ export class Batch {
   private readonly format: typeof Format.SQLValues | typeof Format.TSV;
   private readonly batchSize: number;
   private readonly database: string;
-  private readonly timeoutMs: number;
+  private readonly timeoutMs?: number;
   private readonly headers?: Readonly<Record<string, string>>;
   private readonly signal?: AbortSignal;
 
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
-  private inFlightPromise: Promise<void> | null = null;
+  private inFlightPromise: Promise<InsertResponse> | null = null;
   private pending = 0;
   private sent = 0;
+  private batchesSent = 0;
+  private totalDurationMs = 0;
+  private lastMeta: ResponseMeta;
   private closed = false;
   private aborted = false;
   private firstErr: unknown = null;
 
-  constructor(submitter: BatchSubmitter, insertSQL: string, opts: BatchOptions = {}) {
+  constructor(submitter: BatchSubmitter, target: string, opts: BatchOptions = {}) {
     const format = opts.format ?? Format.SQLValues;
     if (format !== Format.SQLValues && format !== Format.TSV) {
-      throw new Error(
-        `coordinatordb: unsupported batch format ${JSON.stringify(format)} (supported: Format.SQLValues, Format.TSV)`
+      throw createInvalidConfigError(
+        `unsupported batch format ${JSON.stringify(format)} (supported: Format.SQLValues, Format.TSV)`
       );
     }
-    const { prefix, columns } = normalizeBatchInsertSQL(insertSQL, format);
+    const { prefix, columns } = normalizeBatchTarget(target, format, opts.columns);
 
     this.submitter = submitter;
     this.query = prefix;
@@ -57,13 +64,18 @@ export class Batch {
     this.format = format;
     this.batchSize = opts.batchSize && opts.batchSize > 0 ? opts.batchSize : 0;
     this.database = opts.database ?? submitter.defaultDatabase;
-    this.timeoutMs = opts.timeoutMs ?? 0;
+    this.timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : submitter.defaultTimeoutMs;
     this.headers = opts.headers;
     this.signal = opts.signal;
+    this.lastMeta = {
+      endpoint: submitter.defaultEndpoint,
+      durationMs: 0,
+      httpStatus: 200,
+    };
   }
 
-  /** Total number of rows confirmed inserted by the server. */
-  get rowsSent(): number {
+  /** Total number of rows confirmed inserted by the server so far. */
+  rowsSent(): number {
     return this.sent;
   }
 
@@ -96,8 +108,8 @@ export class Batch {
   }
 
   /**
-   * Appends an object row, matching explicit column names from
-   * "INSERT INTO tbl (c1, c2)" if present, or Object.values(row) otherwise.
+   * Appends an object row, matching explicit column names from the batch target
+   * or BatchOptions.columns if present, or Object.values(row) otherwise.
    */
   async appendObject(row: Record<string, unknown>): Promise<void> {
     if (!row || typeof row !== "object") {
@@ -106,7 +118,6 @@ export class Batch {
     if (this.columns.length > 0) {
       const values = this.columns.map((col) => {
         if (col in row) return row[col];
-        // Case-insensitive fallback
         const lower = col.toLowerCase();
         for (const key of Object.keys(row)) {
           if (key.toLowerCase() === lower) return row[key];
@@ -130,20 +141,21 @@ export class Batch {
     await this.flushInternal();
   }
 
-  /** Flushes remaining buffered rows, waits for commit, and closes the batch. */
-  async send(): Promise<void> {
+  /** Flushes remaining buffered rows, waits for commit, closes the batch, and returns InsertResult. */
+  async send(): Promise<InsertResult> {
     if (this.aborted) {
       throw createClosedError("Batch");
     }
     if (this.closed) {
       if (this.firstErr !== null) throw this.firstErr;
-      return;
+      return this.buildResult();
     }
     try {
       await this.flushInternal();
     } finally {
       this.closed = true;
     }
+    return this.buildResult();
   }
 
   /** Cancels any in-flight streaming INSERT without committing pending rows. */
@@ -163,6 +175,19 @@ export class Batch {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.abort();
+  }
+
+  private buildResult(): InsertResult {
+    return new InsertResult({
+      rowsSent: this.sent,
+      batches: this.batchesSent,
+      meta: {
+        endpoint: this.lastMeta.endpoint,
+        durationMs: this.totalDurationMs,
+        httpStatus: this.lastMeta.httpStatus,
+        inTransaction: this.lastMeta.inTransaction,
+      },
+    });
   }
 
   private ensureStream(): void {
@@ -203,8 +228,9 @@ export class Batch {
       closeErr = err;
     }
 
+    let resp: InsertResponse;
     try {
-      await p;
+      resp = await p;
     } catch (serverErr) {
       this.firstErr = serverErr;
       throw serverErr;
@@ -214,7 +240,18 @@ export class Batch {
       this.firstErr = closeErr;
       throw closeErr;
     }
+
     this.sent += flushedRows;
+    this.batchesSent += 1;
+    this.totalDurationMs += resp?.durationMs ?? 0;
+    if (resp) {
+      this.lastMeta = {
+        endpoint: resp.endpoint,
+        durationMs: resp.durationMs,
+        httpStatus: resp.statusCode,
+        inTransaction: resp.inTransaction,
+      };
+    }
   }
 
   private async handleWriteError(writeErr: unknown): Promise<unknown> {
@@ -284,13 +321,24 @@ const TAB_BYTE = new Uint8Array([0x09]);
 const NEWLINE_BYTE = new Uint8Array([0x0a]);
 const NULL_TSV_BYTES = new Uint8Array([0x5c, 0x4e]); // \N
 
-function normalizeBatchInsertSQL(
-  insertSQL: string,
-  format: string
+function normalizeBatchTarget(
+  target: string,
+  format: string,
+  explicitColumns?: readonly string[]
 ): { prefix: string; columns: string[] } {
-  let trimmed = stripTrailingSemicolons(insertSQL).trim();
+  const trimmedRaw = stripTrailingSemicolons(target).trim();
+  if (!trimmedRaw) {
+    throw createInvalidConfigError("batch target cannot be empty");
+  }
+
+  let trimmed = trimmedRaw;
   if (leadingKeyword(trimmed) !== "INSERT") {
-    throw new Error(`coordinatordb: prepareBatch requires an INSERT statement, got ${JSON.stringify(insertSQL)}`);
+    // Target is a table name: quote safely via quoteIdentifier (CLIENT_CONTRACT.md §9.2).
+    const prefix = buildInsertPrefix(trimmedRaw, explicitColumns);
+    return {
+      prefix: `${prefix} FORMAT ${format}`,
+      columns: explicitColumns ? [...explicitColumns] : [],
+    };
   }
 
   const fmtStart = trailingFormatClauseStart(trimmed);
@@ -300,6 +348,7 @@ function normalizeBatchInsertSQL(
     trimmed = trimmed.replace(/\s+VALUES$/i, "").trim();
   }
 
-  const columns = extractInsertColumnList(trimmed);
+  const extracted = extractInsertColumnList(trimmed);
+  const columns = explicitColumns && explicitColumns.length > 0 ? [...explicitColumns] : extracted;
   return { prefix: `${trimmed} FORMAT ${format}`, columns };
 }

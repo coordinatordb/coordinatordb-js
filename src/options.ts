@@ -1,5 +1,5 @@
-import { createInvalidConfigError } from "./errors.js";
-import type { FormatName } from "./formats.js";
+import { ClientError, createInvalidConfigError } from "./errors.js";
+import type { ClientHooks } from "./hooks.js";
 import type { Transport } from "./transport.js";
 import { defaultClientName } from "./version.js";
 
@@ -66,12 +66,16 @@ export interface ClientOptions {
   sessionTimeoutSec?: number;
   /** Enforce read-only mode via HTTP GET and BEGIN READ ONLY. */
   readOnly?: boolean;
+  /** Decode String/FixedString columns as lossless Uint8Array instead of UTF-8 string. */
+  rawStrings?: boolean;
   /** URL path prefix behind an HTTPS reverse proxy (e.g. "/coordinatordb"). */
   pathPrefix?: string;
   /** Custom User-Agent header recorded in system.client_connections. */
   clientName?: string;
   /** Extra HTTP headers sent on every request (e.g. reverse-proxy auth, traceparent). */
   headers?: Readonly<Record<string, string>>;
+  /** Lifecycle observability hooks executed in registration order. */
+  hooks?: ClientHooks | readonly ClientHooks[];
   /** Optional automatic retry policy for Ping and stateless ReadOnly GET queries. */
   retry?: RetryPolicy;
   /** Maximum idle keep-alive connections (Node.js HTTP Agent, default 64). */
@@ -86,32 +90,12 @@ export interface ClientOptions {
   wrapTransport?: (inner: Transport) => Transport;
 }
 
-/** Per-query / per-exec / per-export options. */
-export interface QueryOptions {
-  /** Override target database for this request. */
-  database?: string;
-  /** Execute via HTTP GET (true) or HTTP POST (false). */
-  readOnly?: boolean;
-  /** Named SQL bind parameters sent via HTTP param_<name> ({name:Type}, :name, @name). */
-  params?: Readonly<Record<string, unknown>>;
-  /** Positional '?' arguments formatted as exact CoordinatorDB SQL literals. */
-  args?: readonly unknown[];
-  /** Extra HTTP headers for this request. */
-  headers?: Readonly<Record<string, string>>;
-  /** Per-request timeout in milliseconds. */
-  timeoutMs?: number;
-  /** Optional AbortSignal for request cancellation. */
-  signal?: AbortSignal;
-  /** Override output format (rejected on query() unless Format.TSVWithNamesAndTypes). */
-  format?: FormatName;
-  /** When true, String/FixedString columns decode as lossless Uint8Array instead of UTF-8 string. */
-  rawStrings?: boolean;
-}
-
 /** Options for streaming Batch inserts. */
 export interface BatchOptions {
   /** Override target database for the batch. */
   database?: string;
+  /** Explicit column names when target is a table name (quoted via quoteIdentifier). */
+  columns?: readonly string[];
   /** Auto-flush every N appended rows (0 disables auto-flush). */
   batchSize?: number;
   /** Per-flush timeout in milliseconds. */
@@ -161,7 +145,9 @@ export interface TxOptions {
   headers?: Readonly<Record<string, string>>;
   /** Optional AbortSignal for BEGIN/COMMIT/ROLLBACK. */
   signal?: AbortSignal;
-  /** Automatically retry the entire tx() callback from BEGIN on ErrCodeTransactionConflict (1110). */
+  /** Automatically retry the entire transaction() callback from BEGIN on TRANSACTION_CONFLICT (1110). */
+  retries?: number;
+  /** Alias for retries. */
   maxRetries?: number;
   /** Initial backoff delay in ms for transaction conflict retries (default 50). */
   retryInitialBackoffMs?: number;
@@ -190,6 +176,7 @@ export interface NormalizedConfig {
   readonly queryTimeoutMs: number;
   readonly sessionTimeoutSec: number;
   readonly readOnly: boolean;
+  readonly rawStrings: boolean;
   readonly pathPrefix: string;
   readonly clientName: string;
   readonly headers: Readonly<Record<string, string>>;
@@ -281,7 +268,6 @@ function parseEndpointAddr(
   if (addr.includes("://")) {
     let u: URL;
     try {
-      // Node/WHATWG URL rejects custom schemes with host/port parsing nuances; normalize scheme for parsing.
       const sep = addr.indexOf("://");
       const rawScheme = addr.slice(0, sep).toLowerCase();
       if (rawScheme === "http" || rawScheme === "coordinatordb" || rawScheme === "coordinatordb+http") {
@@ -293,7 +279,7 @@ function parseEndpointAddr(
       }
       u = new URL(`${scheme}://${addr.slice(sep + 3)}`);
     } catch (err) {
-      if (err instanceof Error && err.name === "CoordinatorClientError") {
+      if (err instanceof ClientError) {
         throw err;
       }
       throw createInvalidConfigError(`invalid Addr ${JSON.stringify(addr)}`);
@@ -429,6 +415,7 @@ export function normalizeOptions(opts: ClientOptions = {}): NormalizedConfig {
     queryTimeoutMs,
     sessionTimeoutSec: Math.floor(sessionTimeoutSec),
     readOnly: Boolean(opts.readOnly),
+    rawStrings: Boolean(opts.rawStrings),
     pathPrefix: primary.pathPrefix,
     clientName,
     headers,
@@ -471,7 +458,6 @@ export function parseDSN(dsn: string): ClientOptions {
     throw createInvalidConfigError(`invalid DSN ${JSON.stringify(dsn)}`);
   }
 
-  // Validate explicit port range if present in raw authority (URL() rejects invalid ports or strips default ports).
   const rawAuthorityPort = extractRawPrimaryPort(singleURL);
   let port = 0;
   if (rawAuthorityPort !== undefined) {
@@ -506,8 +492,6 @@ export function parseDSN(dsn: string): ClientOptions {
   const dsnHeaderLowerKeys = new Map<string, string>();
   let hasHeaders = false;
 
-  // Apply aliases before canonical snake_case keys so canonical parameters
-  // deterministically take precedence regardless of query string order.
   const entries = Array.from(u.searchParams.entries());
   const orderedEntries = [
     ...entries.filter(([k]) => !CANONICAL_DSN_KEYS.has(k.toLowerCase())),
@@ -657,7 +641,6 @@ export function parseDSN(dsn: string): ClientOptions {
     opts.addrs = allAddrs;
   }
 
-  // Validate full normalized options eagerly.
   normalizeOptions(opts);
   return opts;
 }
