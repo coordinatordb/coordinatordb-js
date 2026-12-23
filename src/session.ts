@@ -18,11 +18,13 @@ import {
   type RequestOptions,
 } from "./executor.js";
 import { Format, type FormatName } from "./formats.js";
-import type {
-  BatchOptions,
-  NormalizedConfig,
-  SessionOptions,
-  TxOptions,
+import {
+  formatSettingsRecord,
+  validateQueryId,
+  type BatchOptions,
+  type NormalizedConfig,
+  type SessionOptions,
+  type TxOptions,
 } from "./options.js";
 import {
   ExecResult,
@@ -31,7 +33,7 @@ import {
   drainWebStream,
   type ResponseMeta,
 } from "./results.js";
-import { QueryResult } from "./rows.js";
+import { QueryResult, createRowHydrator, type RowHydrator } from "./rows.js";
 import {
   bindPositional,
   formatHTTPParam,
@@ -40,6 +42,7 @@ import {
   quoteIdentifier,
   stripTrailingSemicolons,
 } from "./sql.js";
+import { resolveSqlInput, type SqlInput } from "./sql-builder.js";
 import {
   mergeHeadersCaseInsensitive,
   nowMs,
@@ -67,13 +70,24 @@ export interface SessionHost<TExport extends ExportResult = ExportResult> {
 }
 
 /**
- * Stateful server-side CoordinatorDB HTTP session backed by session_id,
- * session_timeout, session_check, session_close, and X-CoordinatorDB-In-Transaction.
+ * Stateful server-side CoordinatorDB HTTP session backed by `session_id`,
+ * `session_timeout`, `session_check`, `session_close`, and
+ * `X-CoordinatorDB-In-Transaction`.
  *
- * Implements the unified 5-method Executor interface (`query`, `exec`, `insert`,
- * `batch`, `export`) plus nested transactions (`transaction`, `beginTransaction`)
- * and session-state helpers (`useDatabase`, `set`, `prepare`, `executePrepared`,
- * `deallocate`, `close`).
+ * Implements the unified 5-method {@link Executor} interface (`query`,
+ * `queryAs`, `exec`, `insert`, `batch`, `export`) plus nested transactions
+ * (`transaction`, `beginTransaction`) and session-state helpers (`useDatabase`,
+ * `set`, `prepare`, `executePrepared`, `deallocate`, `close`).
+ *
+ * @example
+ * ```ts
+ * const total = await db.session(async (sess) => {
+ *   await sess.set("max_query_time", 30);
+ *   await sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)");
+ *   await sess.insert("scratch", [[1], [2]]);
+ *   return (await sess.query(sql`SELECT sum(id) FROM scratch`)).scalar<bigint>();
+ * });
+ * ```
  */
 export class Session<TExport extends ExportResult = ExportResult> implements Executor<TExport> {
   readonly id: string;
@@ -121,9 +135,21 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return this.closed || this.host.isClosed;
   }
 
-  /** Executes a result-producing SQL query and returns a lazy O(1)-memory QueryResult<T>. */
+  /**
+   * Executes a result-producing SQL query inside this session and returns a lazy
+   * O(1)-memory {@link QueryResult}.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const rows = await (await sess.query(sql`SELECT * FROM scratch WHERE id > ${0}`)).all();
+   * ```
+   */
   async query<T = Record<string, unknown>>(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<QueryResult<T>> {
@@ -138,6 +164,7 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
       durationMs: resp.durationMs,
       httpStatus: resp.statusCode,
       inTransaction: resp.inTransaction,
+      queryId: resp.queryId,
     };
     const result = await QueryResult.create<T>(resp.body, resp.contentType, {
       rawStrings: resolvedOpts.rawStrings ?? this.host.config.rawStrings,
@@ -149,9 +176,46 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return result;
   }
 
-  /** Executes a DDL/DML/control statement (draining body to surface mid-stream errors). */
+  /**
+   * Executes a result-producing SQL query inside this session and hydrates every
+   * row via an ES class constructor or mapper function in O(1) streaming memory.
+   *
+   * @param ctorOrMapper - ES class constructor (`new Ctor(row)`) or mapper function (`(row) => U`).
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a hydrated streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const ids = await (await sess.queryAs((r) => Number(r.id), sql`SELECT id FROM scratch`)).all();
+   * ```
+   */
+  async queryAs<U>(
+    ctorOrMapper: RowHydrator<U>,
+    sql: SqlInput,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<U>> {
+    const hydrator = createRowHydrator<U>(ctorOrMapper);
+    const res = await this.query(sql, params, options);
+    return res.map<U>(hydrator);
+  }
+
+  /**
+   * Executes a DDL, DML, or control statement inside this session (draining the
+   * body to surface mid-stream errors).
+   *
+   * @param sql - SQL statement string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)");
+   * ```
+   */
   async exec(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<ExecResult> {
@@ -165,13 +229,26 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
         durationMs,
         httpStatus: resp.statusCode,
         inTransaction: resp.inTransaction,
+        queryId: resp.queryId,
       });
     } finally {
       release();
     }
   }
 
-  /** Inserts row arrays/iterables or raw formatted bytes/streams into table. */
+  /**
+   * Inserts row arrays/iterables or raw formatted bytes/streams into a table
+   * inside this session.
+   *
+   * @param table - Target table name (quoted automatically).
+   * @param data - Row iterable/async-iterable or raw bytes/string/`ReadableStream`.
+   * @param options - Optional columns, format, `batchSize`, settings, and overrides.
+   * @returns Promise resolving to {@link InsertResult}.
+   * @example
+   * ```ts
+   * await sess.insert("scratch", [[1], [2]]);
+   * ```
+   */
   async insert(
     table: string,
     data: InsertData,
@@ -197,7 +274,9 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
             database: opts.database ?? "",
             query: queryPrefix,
             params: formatParamsRecord(opts.params),
+            settings: formatSettingsRecord(opts.settings),
             headers: opts.headers,
+            queryId: opts.queryId !== undefined ? validateQueryId(opts.queryId) : undefined,
             body,
             timeoutMs:
               opts.timeoutMs !== undefined ? opts.timeoutMs : this.host.config.queryTimeoutMs,
@@ -211,7 +290,20 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     );
   }
 
-  /** Opens an O(1)-memory streaming Batch targeting a table name or INSERT INTO statement. */
+  /**
+   * Opens an O(1)-memory streaming {@link Batch} targeting a table name or
+   * explicit `INSERT INTO` statement inside this session.
+   *
+   * @param target - Table name or `INSERT INTO ...` prefix.
+   * @param opts - Optional columns, `batchSize`, format, settings, and signal.
+   * @returns A new streaming {@link Batch} builder.
+   * @example
+   * ```ts
+   * const batch = sess.batch("scratch", { batchSize: 1_000 });
+   * await batch.append(1);
+   * await batch.send();
+   * ```
+   */
   batch(target: string, opts: BatchOptions = {}): Batch {
     if (this.isClosed) {
       throw createClosedError("Session");
@@ -236,9 +328,23 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     );
   }
 
-  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats without buffering. */
+  /**
+   * Streams arbitrary SQL output in any of the 23 CoordinatorDB formats inside
+   * this session without buffering.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param format - Target output format (e.g. `Format.JSONLines`, `Format.Parquet`).
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link ExportResult}.
+   * @example
+   * ```ts
+   * const exp = await sess.export(sql`SELECT * FROM scratch`, Format.JSONLines);
+   * const data = await exp.bytes();
+   * ```
+   */
   async export(
-    sql: string,
+    sql: SqlInput,
     format: FormatName,
     params?: QueryParams,
     options?: RequestOptions
@@ -253,6 +359,7 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
       durationMs: resp.durationMs,
       httpStatus: resp.statusCode,
       inTransaction: resp.inTransaction,
+      queryId: resp.queryId,
     };
     const result = this.host.createExportResult({
       body: stream,
@@ -265,7 +372,19 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return result;
   }
 
-  /** Starts a manual interactive MVCC transaction borrowing this session. */
+  /**
+   * Starts a manual interactive MVCC transaction borrowing this session
+   * (does not close the session on `commit()` or `rollback()`).
+   *
+   * @param opts - Optional transaction options (`readOnly`, `isolation`, `timeoutMs`, `headers`).
+   * @returns Promise resolving to an active {@link Tx}.
+   * @example
+   * ```ts
+   * const tx = await sess.beginTransaction();
+   * await tx.insert("events", [[1, "click"]]);
+   * await tx.commit();
+   * ```
+   */
   async beginTransaction(opts: TxOptions = {}): Promise<Tx<TExport>> {
     if (this.isClosed) {
       throw createClosedError("Session");
@@ -275,9 +394,19 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
   }
 
   /**
-   * Runs fn inside an interactive MVCC transaction borrowing this session,
-   * committing on normal completion, rolling back on error, and optionally retrying
-   * from BEGIN on TransactionConflictError when options.retries > 0.
+   * Runs `fn` inside an interactive MVCC transaction borrowing this session,
+   * committing on normal completion, rolling back on error, and optionally
+   * retrying from `BEGIN` on `TransactionConflictError` when `options.retries > 0`.
+   *
+   * @param fn - Async callback receiving the active {@link Tx}.
+   * @param options - Optional transaction settings and retry policy.
+   * @returns Promise resolving to the value returned by `fn`.
+   * @example
+   * ```ts
+   * await sess.transaction(async (tx) => {
+   *   await tx.insert("events", [[42, "session_tx"]]);
+   * });
+   * ```
    */
   transaction<R>(
     fn: (tx: Tx<TExport>) => Promise<R>,
@@ -289,7 +418,17 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return runTxWithRetries(options, () => this.beginTransaction(options), fn);
   }
 
-  /** Switches the session's active default database ("USE <quoted_db>"). */
+  /**
+   * Switches the session's active default database (`USE <quoted_db>`).
+   *
+   * @param db - Target database name.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await sess.useDatabase("analytics");
+   * ```
+   */
   async useDatabase(db: string, options?: RequestOptions): Promise<ExecResult> {
     if (!db || !db.trim()) {
       throw createInvalidConfigError("database name cannot be empty");
@@ -297,7 +436,18 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return this.exec(`USE ${quoteIdentifier(db)}`, undefined, options);
   }
 
-  /** Sets a session-scoped setting ("SET <quoted_setting> = <sql_literal>"). */
+  /**
+   * Sets a session-scoped CoordinatorDB setting (`SET <quoted_setting> = <sql_literal>`).
+   *
+   * @param setting - Setting name.
+   * @param value - Value formatted as a CoordinatorDB SQL literal.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await sess.set("max_query_time", 30);
+   * ```
+   */
   async set(setting: string, value: unknown, options?: RequestOptions): Promise<ExecResult> {
     if (!setting || !setting.trim()) {
       throw createInvalidConfigError("setting name cannot be empty");
@@ -309,19 +459,41 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     );
   }
 
-  /** Prepares a named server-side SQL statement ("PREPARE <quoted_name> AS <sql>"). */
-  async prepare(name: string, sql: string, options?: RequestOptions): Promise<ExecResult> {
+  /**
+   * Prepares a named server-side SQL statement (`PREPARE <quoted_name> AS <sql>`).
+   *
+   * @param name - Prepared statement name.
+   * @param sql - SQL query string or {@link SqlFragment} with `$1`, `$2`, ... placeholders.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await sess.prepare("add_nums", "SELECT $1 + $2 AS total");
+   * ```
+   */
+  async prepare(name: string, sql: SqlInput, options?: RequestOptions): Promise<ExecResult> {
     if (!name || !name.trim()) {
       throw createInvalidConfigError("prepared statement name cannot be empty");
     }
-    const cleanSQL = stripTrailingSemicolons(sql).trim();
+    const cleanSQL = stripTrailingSemicolons(resolveSqlInput(sql)).trim();
     if (!cleanSQL) {
       throw createInvalidConfigError("prepared statement SQL cannot be empty");
     }
     return this.exec(`PREPARE ${quoteIdentifier(name)} AS ${cleanSQL}`, undefined, options);
   }
 
-  /** Executes a named prepared statement ("EXECUTE <quoted_name>[(args...)]"). */
+  /**
+   * Executes a previously prepared server-side statement (`EXECUTE <quoted_name>[(args...)]`).
+   *
+   * @param name - Prepared statement name.
+   * @param args - Optional positional arguments bound to `$1`, `$2`, ...
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const total = await (await sess.executePrepared("add_nums", [19, 23])).scalar<number>();
+   * ```
+   */
   async executePrepared<T = Record<string, unknown>>(
     name: string,
     args?: readonly unknown[],
@@ -335,7 +507,17 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return this.query<T>(`EXECUTE ${quoteIdentifier(name)}${argList}`, undefined, options);
   }
 
-  /** Deallocates a named prepared statement ("DEALLOCATE PREPARE <quoted_name>"). */
+  /**
+   * Deallocates a named prepared statement (`DEALLOCATE PREPARE <quoted_name>`).
+   *
+   * @param name - Prepared statement name.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await sess.deallocate("add_nums");
+   * ```
+   */
   async deallocate(name: string, options?: RequestOptions): Promise<ExecResult> {
     if (!name || !name.trim()) {
       throw createInvalidConfigError("prepared statement name cannot be empty");
@@ -343,7 +525,17 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
     return this.exec(`DEALLOCATE PREPARE ${quoteIdentifier(name)}`, undefined, options);
   }
 
-  /** Explicitly closes the server-side HTTP session (POST /?session_id=...&session_close=1). */
+  /**
+   * Explicitly closes the server-side HTTP session (`POST /?session_id=...&session_close=1`).
+   * Safe to call multiple times.
+   *
+   * @param signal - Optional `AbortSignal` for the close request.
+   * @returns Promise resolving once the session is closed.
+   * @example
+   * ```ts
+   * await sess.close();
+   * ```
+   */
   async close(signal?: AbortSignal): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -366,7 +558,7 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
   }
 
   private async executeRaw(
-    sql: string,
+    sql: SqlInput,
     fixedFormat: FormatName | "",
     params?: QueryParams,
     options?: RequestOptions
@@ -378,8 +570,9 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
       throw createSessionBusyError();
     }
 
+    const sqlText = resolveSqlInput(sql);
     const { args, namedParams, options: opts } = resolveParamsAndOptions(params, options);
-    const boundSQL = bindPositional(sql, args);
+    const boundSQL = bindPositional(sqlText, args);
     const preparedSQL = prepareForFormat(boundSQL, fixedFormat);
     const formattedParams = formatParamsRecord(namedParams);
 
@@ -391,6 +584,7 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
       database: db,
       sql: preparedSQL,
       params: formattedParams,
+      settings: formatSettingsRecord(opts.settings),
       headers: mergeHeadersCaseInsensitive(this.headers, opts.headers),
       session: {
         id: this.id,
@@ -398,6 +592,7 @@ export class Session<TExport extends ExportResult = ExportResult> implements Exe
         check: sessionCheck,
       },
       readOnly: effectiveRO,
+      queryId: opts.queryId !== undefined ? validateQueryId(opts.queryId) : undefined,
       timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : this.host.config.queryTimeoutMs,
       signal: opts.signal,
     };

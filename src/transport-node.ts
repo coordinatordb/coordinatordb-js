@@ -1,16 +1,26 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
-import { ConnectionError, CoordinatorError, parseServerError } from "./errors.js";
+import * as zlib from "node:zlib";
+import {
+  ConnectionError,
+  CoordinatorError,
+  parseRetryAfterMs,
+  parseServerError,
+} from "./errors.js";
 import {
   normalizeOptions,
+  validateQueryId,
   type ClientOptions,
   type EndpointConfig,
   type NormalizedConfig,
   type TLSOptions,
 } from "./options.js";
 import {
+  EndpointHealthTracker,
   HEADER_IN_TRANSACTION,
+  HEADER_QUERY_ID,
+  HEADER_RETRY_AFTER,
   MAX_ERROR_BODY_BYTES,
   MAX_PING_BODY_BYTES,
   SessionPinStore,
@@ -18,11 +28,14 @@ import {
   buildCloseSessionURL,
   buildQueryURL,
   createRequestAbort,
+  isGzipContentEncoding,
   mergeHeadersCaseInsensitive,
   nowMs,
   parseInTransactionHeader,
+  resolveResponseQueryId,
   shouldFailoverRead,
   shouldFailoverWrite,
+  shouldMarkEndpointUnhealthy,
   wrapTransportError,
   type ExecuteRequest,
   type ExecuteResponse,
@@ -51,10 +64,12 @@ export class NodeHttpTransport implements Transport {
   private readonly httpsAgent?: https.Agent;
   private activeIdx = 0;
   private readonly sessionPins = new SessionPinStore();
+  private readonly health: EndpointHealthTracker;
 
   constructor(cfg: NormalizedConfig) {
     this.cfg = cfg;
     this.authHeader = buildBasicAuthHeader(cfg.username, cfg.password);
+    this.health = new EndpointHealthTracker(cfg.endpoints.length, cfg.failoverCooldownMs);
 
     this.httpAgent = new http.Agent({
       keepAlive: true,
@@ -74,18 +89,21 @@ export class NodeHttpTransport implements Transport {
   }
 
   async ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult> {
-    const start = this.currentIndex();
-    const count = this.cfg.endpoints.length;
+    const candidates = this.health.selectCandidates(this.currentIndex());
     let lastErr: unknown;
-    for (let offset = 0; offset < count; offset++) {
-      const idx = (start + offset) % count;
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = candidates[i];
       try {
         const result = await this.pingEndpoint(this.cfg.endpoints[idx], signal, opts);
+        this.health.markHealthy(idx);
         this.activeIdx = idx;
         return result;
       } catch (err) {
+        if (shouldMarkEndpointUnhealthy(err, true, signal)) {
+          this.health.markUnhealthy(idx, err instanceof CoordinatorError ? err.retryAfterMs : undefined);
+        }
         lastErr = err;
-        if (offset + 1 >= count || !shouldFailoverRead(err, signal)) {
+        if (i + 1 >= candidates.length || !shouldFailoverRead(err, signal)) {
           throw err;
         }
       }
@@ -115,11 +133,13 @@ export class NodeHttpTransport implements Transport {
     );
     try {
       const status = res.statusCode ?? 0;
+      const isGzip = isGzipContentEncoding(singleHeader(res.headers["content-encoding"]));
       if (status !== 200) {
-        const body = await readIncomingLimited(res);
-        throw parseServerError(status, body);
+        const retryAfterMs = parseRetryAfterMs(singleHeader(res.headers[HEADER_RETRY_AFTER]));
+        const body = await readIncomingLimited(res, MAX_ERROR_BODY_BYTES, isGzip);
+        throw parseServerError(status, body, undefined, retryAfterMs);
       }
-      const raw = await readIncomingLimited(res, MAX_PING_BODY_BYTES);
+      const raw = await readIncomingLimited(res, MAX_PING_BODY_BYTES, isGzip);
       const message = raw.trim() || "Ok.";
       return {
         ok: true,
@@ -133,31 +153,39 @@ export class NodeHttpTransport implements Transport {
   }
 
   async execute(req: ExecuteRequest): Promise<ExecuteResponse> {
-    const count = this.cfg.endpoints.length;
-
     if (req.session && req.session.id) {
       const pinned = this.sessionPins.get(req.session.id);
       if (pinned !== undefined) {
         const resp = await this.executeEndpoint(this.cfg.endpoints[pinned], req);
+        this.health.markHealthy(pinned);
         this.sessionPins.touch(req.session.id, req.session.timeoutSec);
         return resp;
       }
-      const start = this.currentIndex();
+      const candidates = this.health.selectCandidates(this.currentIndex());
       let lastErr: unknown;
-      for (let offset = 0; offset < count; offset++) {
-        const idx = (start + offset) % count;
+      for (let i = 0; i < candidates.length; i++) {
+        const idx = candidates[i];
         try {
           const resp = await this.executeEndpoint(this.cfg.endpoints[idx], req);
+          this.health.markHealthy(idx);
           this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
           this.activeIdx = idx;
           return resp;
         } catch (err) {
           if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
+            this.health.markHealthy(idx);
             this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
             throw err;
           }
+          if (shouldMarkEndpointUnhealthy(err, false, req.signal)) {
+            this.health.markUnhealthy(idx, err instanceof CoordinatorError ? err.retryAfterMs : undefined);
+          }
           lastErr = err;
-          if (req.session.check || offset + 1 >= count || !shouldFailoverWrite(err, req.signal)) {
+          if (
+            req.session.check ||
+            i + 1 >= candidates.length ||
+            !shouldFailoverWrite(err, req.signal)
+          ) {
             throw err;
           }
         }
@@ -165,17 +193,21 @@ export class NodeHttpTransport implements Transport {
       throw lastErr;
     }
 
-    const start = this.currentIndex();
+    const candidates = this.health.selectCandidates(this.currentIndex());
     let lastErr: unknown;
-    for (let offset = 0; offset < count; offset++) {
-      const idx = (start + offset) % count;
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = candidates[i];
       try {
         const resp = await this.executeEndpoint(this.cfg.endpoints[idx], req);
+        this.health.markHealthy(idx);
         this.activeIdx = idx;
         return resp;
       } catch (err) {
+        if (shouldMarkEndpointUnhealthy(err, req.readOnly, req.signal)) {
+          this.health.markUnhealthy(idx, err instanceof CoordinatorError ? err.retryAfterMs : undefined);
+        }
         lastErr = err;
-        if (offset + 1 >= count) throw err;
+        if (i + 1 >= candidates.length) throw err;
         const canFailover = req.readOnly
           ? shouldFailoverRead(err, req.signal)
           : shouldFailoverWrite(err, req.signal);
@@ -188,10 +220,20 @@ export class NodeHttpTransport implements Transport {
   private async executeEndpoint(ep: EndpointConfig, req: ExecuteRequest): Promise<ExecuteResponse> {
     const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
     const urlStr = req.readOnly
-      ? buildQueryURL(ep, this.cfg, req.database, req.sql, req.params, req.session)
-      : buildQueryURL(ep, this.cfg, req.database, "", req.params, req.session);
+      ? buildQueryURL(ep, this.cfg, req.database, req.sql, req.params, req.session, req.settings)
+      : buildQueryURL(ep, this.cfg, req.database, "", req.params, req.session, req.settings);
 
-    const headers = this.buildHeaders(req.headers);
+    const effectiveQueryId =
+      req.queryId !== undefined ? validateQueryId(req.queryId) : this.cfg.queryId;
+    const headers = this.buildHeaders(
+      effectiveQueryId
+        ? mergeHeadersCaseInsensitive(req.headers, { "X-CoordinatorDB-Query-Id": effectiveQueryId })
+        : req.headers
+    );
+    const useCompression = req.compression ?? this.cfg.compression;
+    if (useCompression && !hasHeaderCaseInsensitive(headers, "accept-encoding")) {
+      headers["Accept-Encoding"] = "gzip";
+    }
     if (!req.readOnly) {
       headers["Content-Type"] = "text/plain; charset=utf-8";
     }
@@ -209,52 +251,64 @@ export class NodeHttpTransport implements Transport {
 
     const status = res.statusCode ?? 0;
     const inTransaction = parseInTransactionHeader(singleHeader(res.headers[HEADER_IN_TRANSACTION]));
+    const isGzip = isGzipContentEncoding(singleHeader(res.headers["content-encoding"]));
     if (status < 200 || status >= 300) {
-      const body = await readIncomingLimited(res);
+      const retryAfterMs = parseRetryAfterMs(singleHeader(res.headers[HEADER_RETRY_AFTER]));
+      const body = await readIncomingLimited(res, MAX_ERROR_BODY_BYTES, isGzip);
       cleanup();
-      throw parseServerError(status, body, inTransaction);
+      throw parseServerError(status, body, inTransaction, retryAfterMs);
     }
 
+    const respQueryId = resolveResponseQueryId(
+      singleHeader(res.headers[HEADER_QUERY_ID]),
+      effectiveQueryId
+    );
     return {
-      body: incomingMessageToWebStream(res, cleanup, ep.baseURL),
+      body: incomingMessageToWebStream(res, cleanup, ep.baseURL, isGzip),
       contentType: singleHeader(res.headers["content-type"]) ?? "",
       statusCode: status,
       endpoint: ep.baseURL,
       durationMs: Math.max(0, nowMs() - startedAt),
       inTransaction,
+      queryId: respQueryId,
     };
   }
 
   async insert(req: InsertRequest): Promise<InsertResponse> {
-    const count = this.cfg.endpoints.length;
     const replayable = typeof req.body === "string" || req.body instanceof Uint8Array;
 
     if (req.session && req.session.id) {
       const pinned = this.sessionPins.get(req.session.id);
       if (pinned !== undefined) {
         const resp = await this.insertEndpoint(this.cfg.endpoints[pinned], req);
+        this.health.markHealthy(pinned);
         this.sessionPins.touch(req.session.id, req.session.timeoutSec);
         return resp;
       }
-      const start = this.currentIndex();
+      const candidates = this.health.selectCandidates(this.currentIndex());
       let lastErr: unknown;
-      for (let offset = 0; offset < count; offset++) {
-        const idx = (start + offset) % count;
+      for (let i = 0; i < candidates.length; i++) {
+        const idx = candidates[i];
         try {
           const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
+          this.health.markHealthy(idx);
           this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
           this.activeIdx = idx;
           return resp;
         } catch (err) {
           if (err instanceof CoordinatorError && err.inTransaction !== undefined) {
+            this.health.markHealthy(idx);
             this.sessionPins.set(req.session.id, idx, req.session.timeoutSec);
             throw err;
+          }
+          if (shouldMarkEndpointUnhealthy(err, false, req.signal)) {
+            this.health.markUnhealthy(idx, err instanceof CoordinatorError ? err.retryAfterMs : undefined);
           }
           lastErr = err;
           if (
             !replayable ||
             req.session.check ||
-            offset + 1 >= count ||
+            i + 1 >= candidates.length ||
             !shouldFailoverWrite(err, req.signal)
           ) {
             throw err;
@@ -264,17 +318,21 @@ export class NodeHttpTransport implements Transport {
       throw lastErr;
     }
 
-    const start = this.currentIndex();
+    const candidates = this.health.selectCandidates(this.currentIndex());
     let lastErr: unknown;
-    for (let offset = 0; offset < count; offset++) {
-      const idx = (start + offset) % count;
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = candidates[i];
       try {
         const resp = await this.insertEndpoint(this.cfg.endpoints[idx], req);
+        this.health.markHealthy(idx);
         this.activeIdx = idx;
         return resp;
       } catch (err) {
+        if (shouldMarkEndpointUnhealthy(err, false, req.signal)) {
+          this.health.markUnhealthy(idx, err instanceof CoordinatorError ? err.retryAfterMs : undefined);
+        }
         lastErr = err;
-        if (!replayable || offset + 1 >= count || !shouldFailoverWrite(err, req.signal)) {
+        if (!replayable || i + 1 >= candidates.length || !shouldFailoverWrite(err, req.signal)) {
           throw err;
         }
       }
@@ -284,8 +342,22 @@ export class NodeHttpTransport implements Transport {
 
   private async insertEndpoint(ep: EndpointConfig, req: InsertRequest): Promise<InsertResponse> {
     const effectiveTimeout = req.timeoutMs !== undefined ? req.timeoutMs : this.cfg.queryTimeoutMs;
-    const urlStr = buildQueryURL(ep, this.cfg, req.database, req.query, req.params, req.session);
-    const headers = this.buildHeaders(req.headers);
+    const urlStr = buildQueryURL(
+      ep,
+      this.cfg,
+      req.database,
+      req.query,
+      req.params,
+      req.session,
+      req.settings
+    );
+    const effectiveQueryId =
+      req.queryId !== undefined ? validateQueryId(req.queryId) : this.cfg.queryId;
+    const headers = this.buildHeaders(
+      effectiveQueryId
+        ? mergeHeadersCaseInsensitive(req.headers, { "X-CoordinatorDB-Query-Id": effectiveQueryId })
+        : req.headers
+    );
     headers["Content-Type"] = "application/octet-stream";
 
     const startedAt = nowMs();
@@ -301,17 +373,24 @@ export class NodeHttpTransport implements Transport {
     try {
       const status = res.statusCode ?? 0;
       const inTransaction = parseInTransactionHeader(singleHeader(res.headers[HEADER_IN_TRANSACTION]));
+      const isGzip = isGzipContentEncoding(singleHeader(res.headers["content-encoding"]));
       if (status < 200 || status >= 300) {
         abortReq();
-        const body = await readIncomingLimited(res);
-        throw parseServerError(status, body, inTransaction);
+        const retryAfterMs = parseRetryAfterMs(singleHeader(res.headers[HEADER_RETRY_AFTER]));
+        const body = await readIncomingLimited(res, MAX_ERROR_BODY_BYTES, isGzip);
+        throw parseServerError(status, body, inTransaction, retryAfterMs);
       }
+      const respQueryId = resolveResponseQueryId(
+        singleHeader(res.headers[HEADER_QUERY_ID]),
+        effectiveQueryId
+      );
       await drainIncoming(res);
       return {
         statusCode: status,
         endpoint: ep.baseURL,
         durationMs: Math.max(0, nowMs() - startedAt),
         inTransaction,
+        queryId: respQueryId,
       };
     } catch (err) {
       abortReq();
@@ -344,8 +423,10 @@ export class NodeHttpTransport implements Transport {
     try {
       const status = res.statusCode ?? 0;
       if (status < 200 || status >= 300) {
-        const body = await readIncomingLimited(res);
-        throw parseServerError(status, body);
+        const isGzip = isGzipContentEncoding(singleHeader(res.headers["content-encoding"]));
+        const retryAfterMs = parseRetryAfterMs(singleHeader(res.headers[HEADER_RETRY_AFTER]));
+        const body = await readIncomingLimited(res, MAX_ERROR_BODY_BYTES, isGzip);
+        throw parseServerError(status, body, undefined, retryAfterMs);
       }
       await drainIncoming(res);
     } finally {
@@ -607,10 +688,15 @@ function writeChunkWithBackpressure(
 function incomingMessageToWebStream(
   res: http.IncomingMessage,
   cleanup: () => void,
-  endpoint: string
+  endpoint: string,
+  isGzip = false
 ): ReadableStream<Uint8Array> {
+  const gunzip = isGzip ? zlib.createGunzip() : null;
+  const source: NodeJS.ReadableStream = gunzip ? res.pipe(gunzip) : res;
+
   let cleaned = false;
   let canceled = false;
+  let errored = false;
   const done = (): void => {
     if (!cleaned) {
       cleaned = true;
@@ -620,45 +706,66 @@ function incomingMessageToWebStream(
   let onData: ((chunk: Buffer) => void) | undefined;
   return new ReadableStream<Uint8Array>({
     start(controller) {
+      const failStream = (err: Error, prefix = "response stream error"): void => {
+        if (errored || canceled) return;
+        errored = true;
+        done();
+        if (gunzip) {
+          res.unpipe(gunzip);
+          gunzip.destroy();
+        }
+        try {
+          controller.error(
+            new ConnectionError(`coordinatordb: ${prefix} (${endpoint}): ${err.message}`, {
+              dialFailed: false,
+              timedOut: false,
+              endpoint,
+              cause: err,
+            })
+          );
+        } catch {
+          // Already closed/errored.
+        }
+      };
+
       onData = (chunk: Buffer): void => {
-        if (canceled || cleaned) return;
+        if (canceled || cleaned || errored) return;
         try {
           controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
           if ((controller.desiredSize ?? 1) <= 0) {
-            res.pause();
+            source.pause();
           }
         } catch {
           // Stream was already canceled/closed.
-          res.pause();
+          source.pause();
         }
       };
-      res.on("data", onData);
-      res.once("end", () => {
+      source.on("data", onData);
+      source.once("end", () => {
+        if (errored || canceled) return;
         done();
-        if (canceled) return;
         try {
           controller.close();
         } catch {
           // Already closed/errored.
         }
       });
-      res.once("error", (err) => {
-        done();
-        if (canceled) return;
-        try {
-          controller.error(
-            new ConnectionError(
-              `coordinatordb: response stream error (${endpoint}): ${err.message}`,
-              { dialFailed: false, timedOut: false, endpoint, cause: err }
-            )
-          );
-        } catch {
-          // Already closed/errored.
-        }
+      source.once("error", (err: Error) => {
+        failStream(err, gunzip ? "gzip decompression error" : "response stream error");
       });
+      if (gunzip) {
+        res.once("error", (err: Error) => {
+          failStream(err, "response stream error");
+        });
+      }
       res.once("close", () => {
-        if (!cleaned && !canceled && !res.complete) {
+        if (!cleaned && !canceled && !errored && !res.complete) {
+          errored = true;
           done();
+          if (gunzip) {
+            res.unpipe(gunzip);
+            gunzip.destroy();
+          }
           try {
             controller.error(
               new ConnectionError(
@@ -673,14 +780,18 @@ function incomingMessageToWebStream(
       });
     },
     pull() {
-      if (!canceled && !cleaned) {
-        res.resume();
+      if (!canceled && !cleaned && !errored) {
+        source.resume();
       }
     },
     cancel() {
       canceled = true;
       if (onData) {
-        res.off("data", onData);
+        source.off("data", onData);
+      }
+      if (gunzip) {
+        res.unpipe(gunzip);
+        gunzip.destroy();
       }
       res.destroy();
       done();
@@ -690,9 +801,12 @@ function incomingMessageToWebStream(
 
 function readIncomingLimited(
   res: http.IncomingMessage,
-  maxBytes = MAX_ERROR_BODY_BYTES
+  maxBytes = MAX_ERROR_BODY_BYTES,
+  isGzip = false
 ): Promise<string> {
   return new Promise((resolve) => {
+    const gunzip = isGzip ? zlib.createGunzip() : null;
+    const source: NodeJS.ReadableStream = gunzip ? res.pipe(gunzip) : res;
     const chunks: Buffer[] = [];
     let total = 0;
     let done = false;
@@ -701,16 +815,19 @@ function readIncomingLimited(
       done = true;
       resolve(Buffer.concat(chunks, total).toString("utf8"));
     };
-    res.on("data", (chunk: Buffer) => {
+    source.on("data", (chunk: Buffer) => {
       if (total < maxBytes) {
         const take = Math.min(chunk.length, maxBytes - total);
         chunks.push(chunk.subarray(0, take));
         total += take;
       }
     });
-    res.once("end", finish);
-    res.once("close", finish);
-    res.once("error", finish);
+    source.once("end", finish);
+    source.once("close", finish);
+    source.once("error", finish);
+    if (gunzip) {
+      res.once("error", finish);
+    }
   });
 }
 

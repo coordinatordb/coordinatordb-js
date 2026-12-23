@@ -28,6 +28,7 @@ import {
   normalizeOptions,
   parseColumnType,
   parseDSN,
+  parseRetryAfterMs,
   parseServerError,
   parseUseDatabase,
   prepareForFormat,
@@ -140,6 +141,7 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
       quote_identifier: Array<{ raw: string; expected: string }>;
       sql_literal_encoding: Array<{ kind: string; value?: unknown; expected: string }>;
       http_param_encoding: Array<{ kind: string; value?: unknown; expected: string }>;
+      retry_after: Array<{ header: string; expected_ms: number | null }>;
     }>("conformance.json");
 
     for (const tc of spec.dsn_valid) {
@@ -283,6 +285,16 @@ describe("Shared CoordinatorDB Client Contract Conformance", () => {
     for (const tc of spec.http_param_encoding) {
       const val = decodeConformanceValue(tc.kind, tc.value);
       assert.equal(formatHTTPParam(val), tc.expected, `http_param:${tc.kind}`);
+    }
+
+    assert.ok(spec.retry_after.length > 0);
+    for (const tc of spec.retry_after) {
+      const got = parseRetryAfterMs(tc.header);
+      if (tc.expected_ms === null) {
+        assert.equal(got, undefined, `retry_after:${JSON.stringify(tc.header)}`);
+      } else {
+        assert.equal(got, tc.expected_ms, `retry_after:${JSON.stringify(tc.header)}`);
+      }
     }
 
     // Strict Decimal fixed-point, invalid Date rejection, and lossless rawStrings inside Array(String)

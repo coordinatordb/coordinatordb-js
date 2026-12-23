@@ -18,18 +18,34 @@ import type { FormatName } from "./formats.js";
 import type { BatchOptions, TxOptions } from "./options.js";
 import type { ExecResult, ExportResult, InsertResult } from "./results.js";
 import { sleepBackoff } from "./retry.js";
-import type { QueryResult } from "./rows.js";
+import type { QueryResult, RowHydrator } from "./rows.js";
 import type { Session } from "./session.js";
 import { quoteIdentifier, stripTrailingSemicolons } from "./sql.js";
+import { resolveSqlInput, type SqlInput } from "./sql-builder.js";
 import { mergeHeadersCaseInsensitive } from "./transport.js";
 
 /**
  * Interactive CoordinatorDB MVCC Snapshot Isolation transaction backed by a
  * stateful HTTP session.
  *
- * Implements the unified 5-method Executor interface (`query`, `exec`, `insert`,
- * `batch`, `export`) plus transaction controls (`savepoint`, `rollbackTo`,
- * `releaseSavepoint`, `commit`, `rollback`) and `Symbol.asyncDispose` auto-rollback.
+ * Implements the unified 5-method {@link Executor} interface (`query`,
+ * `queryAs`, `exec`, `insert`, `batch`, `export`) plus transaction controls
+ * (`savepoint`, `rollbackTo`, `releaseSavepoint`, `commit`, `rollback`) and
+ * `Symbol.asyncDispose` auto-rollback.
+ *
+ * @example
+ * ```ts
+ * await db.transaction(
+ *   async (tx) => {
+ *     await tx.exec(sql`INSERT INTO events VALUES (${1}, ${"purchase"})`);
+ *     await tx.savepoint("audit", async (sp) => {
+ *       const count = await (await sp.query("SELECT count() FROM events")).scalar<bigint>();
+ *       await sp.exec(sql`INSERT INTO audit_log VALUES (${count})`);
+ *     });
+ *   },
+ *   { retries: 3 }
+ * );
+ * ```
  */
 export class Tx<TExport extends ExportResult = ExportResult> implements Executor<TExport> {
   private readonly session: Session<TExport>;
@@ -63,9 +79,21 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     return !this.done && this.session.inTransaction;
   }
 
-  /** Executes a result-producing SQL query inside this transaction. */
+  /**
+   * Executes a result-producing SQL query inside this transaction and returns
+   * a lazy O(1)-memory {@link QueryResult}.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const count = await (await tx.query(sql`SELECT count() FROM events WHERE kind = ${"purchase"}`)).scalar<bigint>();
+   * ```
+   */
   async query<T = Record<string, unknown>>(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<QueryResult<T>> {
@@ -73,20 +101,68 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     return this.session.query<T>(sql, params, this.mergeReqOpts(options, false));
   }
 
-  /** Executes a DDL/DML/control statement inside this transaction. */
+  /**
+   * Executes a result-producing SQL query inside this transaction and hydrates
+   * every row via an ES class constructor or mapper function in O(1) streaming memory.
+   *
+   * @param ctorOrMapper - ES class constructor (`new Ctor(row)`) or mapper function (`(row) => U`).
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a hydrated streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const row = await (await tx.queryAs((r) => String(r.kind), sql`SELECT kind FROM events WHERE id = ${1}`)).one();
+   * ```
+   */
+  async queryAs<U>(
+    ctorOrMapper: RowHydrator<U>,
+    sql: SqlInput,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<U>> {
+    this.assertOpen();
+    return this.session.queryAs<U>(ctorOrMapper, sql, params, this.mergeReqOpts(options, false));
+  }
+
+  /**
+   * Executes a DDL, DML, or control statement inside this transaction.
+   *
+   * @param sql - Non-empty SQL statement string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult}.
+   * @example
+   * ```ts
+   * await tx.exec(sql`INSERT INTO events VALUES (${10}, ${"refund"})`);
+   * ```
+   */
   async exec(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<ExecResult> {
     this.assertOpen();
-    if (!stripTrailingSemicolons(sql).trim()) {
+    const sqlText = resolveSqlInput(sql);
+    if (!stripTrailingSemicolons(sqlText).trim()) {
       throw new Error("coordinatordb: empty statement in transaction");
     }
-    return this.session.exec(sql, params, this.mergeReqOpts(options, false));
+    return this.session.exec(sqlText, params, this.mergeReqOpts(options, false));
   }
 
-  /** Inserts row arrays/iterables or raw formatted bytes/streams inside this transaction. */
+  /**
+   * Inserts row arrays/iterables or raw formatted bytes/streams inside this
+   * transaction.
+   *
+   * @param table - Target table name (quoted automatically).
+   * @param data - Row iterable/async-iterable or raw bytes/string/`ReadableStream`.
+   * @param options - Optional columns, format, `batchSize`, settings, and overrides.
+   * @returns Promise resolving to {@link InsertResult}.
+   * @example
+   * ```ts
+   * await tx.insert("events", [{ id: 10, kind: "refund" }]);
+   * ```
+   */
   async insert(
     table: string,
     data: InsertData,
@@ -110,7 +186,19 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     return this.session.insert(table, data, merged);
   }
 
-  /** Opens an O(1)-memory streaming Batch inside this transaction. */
+  /**
+   * Opens an O(1)-memory streaming {@link Batch} inside this transaction.
+   *
+   * @param target - Table name or `INSERT INTO ...` prefix.
+   * @param opts - Optional columns, `batchSize`, format, settings, and signal.
+   * @returns A new streaming {@link Batch} builder.
+   * @example
+   * ```ts
+   * const batch = tx.batch("events", { columns: ["id", "kind"] });
+   * await batch.append(1, "click");
+   * await batch.send();
+   * ```
+   */
   batch(target: string, opts: BatchOptions = {}): Batch {
     this.assertOpen();
     if (this.readOnly) {
@@ -129,9 +217,23 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     return this.session.batch(target, merged);
   }
 
-  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats inside this transaction. */
+  /**
+   * Streams arbitrary SQL output in any of the 23 CoordinatorDB formats inside
+   * this transaction.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param format - Target output format (e.g. `Format.JSONLines`, `Format.CSV`).
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link ExportResult}.
+   * @example
+   * ```ts
+   * const exp = await tx.export(sql`SELECT * FROM events ORDER BY id`, Format.JSONLines);
+   * const bytes = await exp.bytes();
+   * ```
+   */
   async export(
-    sql: string,
+    sql: SqlInput,
     format: FormatName,
     params?: QueryParams,
     options?: RequestOptions
@@ -141,9 +243,22 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
   }
 
   /**
-   * Creates a named savepoint ("SAVEPOINT <name>").
-   * - Callback form: runs fn(tx), releases on success, rolls back to savepoint on error and rethrows.
-   * - Manual form (fn omitted): creates the savepoint for manual rollbackTo() / releaseSavepoint().
+   * Creates a named savepoint (`SAVEPOINT <name>`).
+   * - **Callback form**: runs `fn(tx)`, releases on success, rolls back to the
+   *   savepoint on error and rethrows.
+   * - **Manual form** (`fn` omitted): creates the savepoint for manual
+   *   {@link rollbackTo} / {@link releaseSavepoint}.
+   *
+   * @param name - Non-empty savepoint identifier.
+   * @param fnOrSignal - Optional async callback or `AbortSignal`.
+   * @param signal - Optional `AbortSignal` (when using callback form).
+   * @returns Promise resolving to `fn`'s result (callback form) or `void` (manual form).
+   * @example
+   * ```ts
+   * await tx.savepoint("sp1", async (sp) => {
+   *   await sp.exec(sql`INSERT INTO events VALUES (${99}, ${"tentative"})`);
+   * });
+   * ```
    */
   savepoint(name: string, signal?: AbortSignal): Promise<void>;
   savepoint<R>(
@@ -182,7 +297,17 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     );
   }
 
-  /** Rolls back changes made after the named savepoint ("ROLLBACK TO SAVEPOINT <name>"). */
+  /**
+   * Rolls back changes made after the named savepoint (`ROLLBACK TO SAVEPOINT <name>`).
+   *
+   * @param name - Previously created savepoint name.
+   * @param signal - Optional `AbortSignal`.
+   * @returns Promise resolving once the rollback completes.
+   * @example
+   * ```ts
+   * await tx.rollbackTo("sp1");
+   * ```
+   */
   async rollbackTo(name: string, signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     assertSavepointName(name);
@@ -193,7 +318,17 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     );
   }
 
-  /** Releases a named savepoint ("RELEASE SAVEPOINT <name>"). */
+  /**
+   * Releases a named savepoint (`RELEASE SAVEPOINT <name>`).
+   *
+   * @param name - Previously created savepoint name.
+   * @param signal - Optional `AbortSignal`.
+   * @returns Promise resolving once the savepoint is released.
+   * @example
+   * ```ts
+   * await tx.releaseSavepoint("sp1");
+   * ```
+   */
   async releaseSavepoint(name: string, signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     assertSavepointName(name);
@@ -204,7 +339,16 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     );
   }
 
-  /** Commits the transaction and closes the underlying session if owned. */
+  /**
+   * Commits the transaction and closes the underlying session if owned.
+   *
+   * @param signal - Optional `AbortSignal`.
+   * @returns Promise resolving once the transaction commits.
+   * @example
+   * ```ts
+   * await tx.commit();
+   * ```
+   */
   async commit(signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     try {
@@ -218,7 +362,17 @@ export class Tx<TExport extends ExportResult = ExportResult> implements Executor
     }
   }
 
-  /** Rolls back the transaction and closes the underlying session if owned. Safe to call repeatedly. */
+  /**
+   * Rolls back the transaction and closes the underlying session if owned.
+   * Safe to call repeatedly.
+   *
+   * @param signal - Optional `AbortSignal`.
+   * @returns Promise resolving once rollback completes.
+   * @example
+   * ```ts
+   * await tx.rollback();
+   * ```
+   */
   async rollback(signal?: AbortSignal): Promise<void> {
     if (this.done) return;
     this.done = true;
@@ -322,7 +476,7 @@ export async function runTxWithRetries<R, TExport extends ExportResult>(
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (attempt > 0) {
-      await sleepBackoff(attempt, initialMs, maxMs, opts.signal);
+      await sleepBackoff(attempt, initialMs, maxMs, opts.signal, lastErr);
     }
     let tx: Tx<TExport>;
     try {

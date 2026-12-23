@@ -1,9 +1,15 @@
 import { ConnectionError, CoordinatorError, ErrorCode } from "./errors.js";
-import type { EndpointConfig, NormalizedConfig } from "./options.js";
+import {
+  validateSettingName,
+  type EndpointConfig,
+  type NormalizedConfig,
+} from "./options.js";
 
 export const MAX_ERROR_BODY_BYTES = 64 * 1024;
 export const MAX_PING_BODY_BYTES = 4096;
 export const HEADER_IN_TRANSACTION = "x-coordinatordb-in-transaction";
+export const HEADER_QUERY_ID = "x-coordinatordb-query-id";
+export const HEADER_RETRY_AFTER = "retry-after";
 
 /** Health-check response returned by Client.ping() and Transport.ping(). */
 export interface PingResult {
@@ -48,9 +54,12 @@ export interface ExecuteRequest {
   readonly database: string;
   readonly sql: string;
   readonly params?: Readonly<Record<string, string>>;
+  readonly settings?: Readonly<Record<string, string>>;
   readonly headers?: Readonly<Record<string, string>>;
   readonly session?: SessionRequestOptions;
   readonly readOnly: boolean;
+  readonly compression?: boolean;
+  readonly queryId?: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }
@@ -63,6 +72,7 @@ export interface ExecuteResponse {
   readonly endpoint: string;
   readonly durationMs: number;
   readonly inTransaction?: boolean;
+  readonly queryId?: string;
 }
 
 /** Low-level streaming INSERT request passed to Transport.insert. */
@@ -70,8 +80,10 @@ export interface InsertRequest {
   readonly database: string;
   readonly query: string;
   readonly params?: Readonly<Record<string, string>>;
+  readonly settings?: Readonly<Record<string, string>>;
   readonly headers?: Readonly<Record<string, string>>;
   readonly session?: SessionRequestOptions;
+  readonly queryId?: string;
   readonly body: InsertBodyInput;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -83,6 +95,7 @@ export interface InsertResponse {
   readonly endpoint: string;
   readonly durationMs: number;
   readonly inTransaction?: boolean;
+  readonly queryId?: string;
 }
 
 /** Pluggable wire transport interface used by Client, Session, Tx, and Batch. */
@@ -137,7 +150,8 @@ export function buildQueryURL(
   database: string,
   query: string,
   params?: Readonly<Record<string, string>>,
-  session?: SessionRequestOptions
+  session?: SessionRequestOptions,
+  settings?: Readonly<Record<string, string>>
 ): string {
   const parts: string[] = [];
   const push = (k: string, v: string): void => {
@@ -168,7 +182,49 @@ export function buildQueryURL(
       push(`param_${k}`, params[k]);
     }
   }
+  const mergedSettings = mergeSettingsMaps(cfg.settings, settings);
+  if (mergedSettings) {
+    const keys = Object.keys(mergedSettings).sort();
+    for (const k of keys) {
+      const validKey = validateSettingName(k);
+      push(validKey, mergedSettings[k]);
+    }
+  }
   return parts.length > 0 ? `${ep.baseURL}/?${parts.join("&")}` : `${ep.baseURL}/`;
+}
+
+function mergeSettingsMaps(
+  base?: Readonly<Record<string, string>>,
+  override?: Readonly<Record<string, string>>
+): Record<string, string> | undefined {
+  const hasBase = base !== undefined && Object.keys(base).length > 0;
+  const hasOverride = override !== undefined && Object.keys(override).length > 0;
+  if (!hasBase && !hasOverride) return undefined;
+  return {
+    ...(base ?? {}),
+    ...(override ?? {}),
+  };
+}
+
+/** Reports whether an HTTP Content-Encoding header indicates gzip compression. */
+export function isGzipContentEncoding(val: string | null | undefined): boolean {
+  if (!val) return false;
+  for (const token of val.split(",")) {
+    const lower = token.trim().toLowerCase();
+    if (lower === "gzip" || lower === "x-gzip") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Resolves ResponseMeta.queryId preferring server-echoed X-CoordinatorDB-Query-Id over sent queryId. */
+export function resolveResponseQueryId(
+  echoedHeader: string | null | undefined,
+  sentQueryId?: string
+): string | undefined {
+  const trimmed = echoedHeader?.trim();
+  return trimmed ? trimmed : sentQueryId;
 }
 
 /** Builds the explicit session close URL (POST /?session_id=...&session_close=1). */
@@ -297,6 +353,135 @@ export function shouldFailoverWrite(err: unknown, signal?: AbortSignal): boolean
   }
   // Fail over writes only when TCP dial failed before any request bytes reached the node.
   return isPreConnectError(err);
+}
+
+/**
+ * Reports whether an error should place the endpoint into cooldown in the
+ * health-aware failover circuit breaker (dial failure, 5009/5010/5011, or
+ * HTTP 502/503 on reads/ping).
+ */
+export function shouldMarkEndpointUnhealthy(
+  err: unknown,
+  readOnlyOrPing: boolean,
+  signal?: AbortSignal
+): boolean {
+  if (signal?.aborted || isAbortError(err)) return false;
+  if (isPreConnectError(err)) return true;
+  if (err instanceof CoordinatorError) {
+    if (
+      err.code === ErrorCode.NotMetastoreLeader ||
+      err.code === ErrorCode.NoMetastoreQuorum ||
+      err.code === ErrorCode.ShardFailoverInProgress
+    ) {
+      return true;
+    }
+    if (readOnlyOrPing) {
+      return (
+        err.httpStatus === 502 ||
+        err.httpStatus === 503 ||
+        err.code === ErrorCode.TooManyConnections ||
+        err.code === ErrorCode.TooManyQueries
+      );
+    }
+  }
+  return false;
+}
+
+export interface EndpointHealthState {
+  unhealthyUntil: number;
+  consecutiveFailures: number;
+}
+
+/**
+ * Per-endpoint cooldown circuit breaker for multi-endpoint cluster failover
+ * (CLIENT_CONTRACT.md §2.0): skips cooled-down dead nodes with zero wasted dials,
+ * probes soonest-expiring endpoint when all nodes are in cooldown (half-open
+ * fallback), honors Retry-After delays, and immediately resets state on success.
+ */
+export class EndpointHealthTracker {
+  private readonly states: EndpointHealthState[];
+  private readonly defaultCooldownMs: number;
+  private readonly clock: () => number;
+
+  constructor(endpointCount: number, defaultCooldownMs: number, clock: () => number = nowMs) {
+    const count = Math.max(0, Math.floor(endpointCount));
+    this.states = Array.from({ length: count }, () => ({
+      unhealthyUntil: 0,
+      consecutiveFailures: 0,
+    }));
+    this.defaultCooldownMs = defaultCooldownMs > 0 ? defaultCooldownMs : 0;
+    this.clock = clock;
+  }
+
+  /** Marks endpoint idx unhealthy for max(failoverCooldownMs, retryAfterMs ?? 0). */
+  markUnhealthy(idx: number, retryAfterMs?: number): void {
+    if (this.defaultCooldownMs <= 0) return;
+    const state = this.states[idx];
+    if (!state) return;
+    const retryDelay = retryAfterMs !== undefined && retryAfterMs > 0 ? retryAfterMs : 0;
+    const cooldownMs = Math.max(this.defaultCooldownMs, retryDelay);
+    const now = this.clock();
+    state.consecutiveFailures += 1;
+    state.unhealthyUntil = Math.max(state.unhealthyUntil, now + cooldownMs);
+  }
+
+  /** Clears endpoint cooldown and consecutive failure count immediately upon success. */
+  markHealthy(idx: number): void {
+    const state = this.states[idx];
+    if (!state) return;
+    state.unhealthyUntil = 0;
+    state.consecutiveFailures = 0;
+  }
+
+  /** Reports whether endpoint idx is currently healthy (not in cooldown). */
+  isHealthy(idx: number): boolean {
+    if (this.defaultCooldownMs <= 0) return true;
+    const state = this.states[idx];
+    if (!state) return false;
+    return state.unhealthyUntil <= this.clock();
+  }
+
+  /** Returns a snapshot of endpoint health state for diagnostics/testing. */
+  getState(idx: number): Readonly<EndpointHealthState> {
+    const state = this.states[idx];
+    return state ? { ...state } : { unhealthyUntil: 0, consecutiveFailures: 0 };
+  }
+
+  /**
+   * Selects candidate endpoint indices starting from sticky startIdx:
+   * - Prefers healthy endpoints only (skipping cooled-down dead nodes).
+   * - Half-open probe fallback: when ALL endpoints are in cooldown, returns all
+   *   endpoints ordered by soonest-expiring cooldown first.
+   */
+  selectCandidates(startIdx: number): number[] {
+    const count = this.states.length;
+    if (count === 0) return [];
+    const base = ((startIdx % count) + count) % count;
+    const roundRobin: number[] = [];
+    for (let offset = 0; offset < count; offset++) {
+      roundRobin.push((base + offset) % count);
+    }
+    if (count === 1 || this.defaultCooldownMs <= 0) {
+      return roundRobin;
+    }
+
+    const now = this.clock();
+    const healthy: number[] = [];
+    for (const idx of roundRobin) {
+      if (this.states[idx].unhealthyUntil <= now) {
+        healthy.push(idx);
+      }
+    }
+    if (healthy.length > 0) {
+      return healthy;
+    }
+
+    // Half-open probe fallback: all endpoints are in cooldown; try soonest-expiring first.
+    return [...roundRobin].sort((a, b) => {
+      const diff = this.states[a].unhealthyUntil - this.states[b].unhealthyUntil;
+      return diff !== 0 ? diff : roundRobin.indexOf(a) - roundRobin.indexOf(b);
+    });
+  }
 }
 
 /**

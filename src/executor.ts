@@ -1,25 +1,49 @@
 import type { Batch } from "./batch.js";
 import { createInvalidConfigError } from "./errors.js";
 import { Format, type FormatName } from "./formats.js";
-import type { BatchOptions } from "./options.js";
+import type { BatchOptions, SettingValue } from "./options.js";
 import {
   ExportResult,
   InsertResult,
   type ExecResult,
   type ExportResultInit,
 } from "./results.js";
-import type { QueryResult } from "./rows.js";
+import type { QueryResult, RowHydrator } from "./rows.js";
 import { quoteIdentifier } from "./sql.js";
+import type { SqlInput } from "./sql-builder.js";
 import type { InsertBodyInput, InsertResponse } from "./transport.js";
 
 /**
  * Auto-detected query parameter argument:
- * - Array -> positional '?' arguments formatted as safe CoordinatorDB SQL literals
- * - Plain object -> HTTP param_<name> named parameters ({name:Type}, :name, @name)
+ * - Array -> positional `?` arguments formatted as safe CoordinatorDB SQL literals
+ * - Plain object -> HTTP `param_<name>` named parameters (`{name:Type}`, `:name`, `@name`)
+ *
+ * @example
+ * ```ts
+ * // Positional '?' arguments
+ * await db.query("SELECT * FROM events WHERE kind = ? LIMIT ?", ["purchase", 10]);
+ *
+ * // Named HTTP param_* bindings
+ * await db.query("SELECT * FROM events WHERE amount >= {min:UInt64}", { min: 100 });
+ * ```
  */
 export type QueryParams = readonly unknown[] | Readonly<Record<string, unknown>>;
 
-/** Per-call execution overrides for query(), exec(), and export(). */
+/**
+ * Per-call execution overrides for {@link Executor.query}, {@link Executor.queryAs},
+ * {@link Executor.exec}, and {@link Executor.export}.
+ *
+ * @example
+ * ```ts
+ * const res = await db.query("SELECT * FROM events WHERE id > ?", [10], {
+ *   database: "analytics",
+ *   readOnly: true,
+ *   timeoutMs: 5_000,
+ *   queryId: "dashboard-top-events",
+ *   settings: { max_workers: 4 },
+ * });
+ * ```
+ */
 export interface RequestOptions {
   /** Override target database for this request. */
   database?: string;
@@ -31,6 +55,10 @@ export interface RequestOptions {
   args?: readonly unknown[];
   /** Extra HTTP headers for this request. */
   headers?: Readonly<Record<string, string>>;
+  /** Per-request CoordinatorDB engine SETTINGS (merged over client-scoped settings; per-request wins). */
+  settings?: Readonly<Record<string, SettingValue>>;
+  /** Query correlation ID sent in X-CoordinatorDB-Query-Id header. */
+  queryId?: string;
   /** Per-request timeout in milliseconds (0 disables timeout). */
   timeoutMs?: number;
   /** Optional AbortSignal for request cancellation. */
@@ -41,16 +69,46 @@ export interface RequestOptions {
   bigIntUInt64?: boolean;
 }
 
-/** Single row accepted by insert(): positional value tuple or column-keyed object. */
+/**
+ * Single row accepted by {@link Executor.insert}: either a positional value
+ * tuple or a column-keyed plain object.
+ *
+ * @example
+ * ```ts
+ * const positional: InsertRow = [1, "signup", 0];
+ * const keyed: InsertRow = { id: 1, kind: "signup", amount: 0 };
+ * ```
+ */
 export type InsertRow = readonly unknown[] | Readonly<Record<string, unknown>>;
 
-/** Payload accepted by insert(): row arrays/iterables OR raw formatted bytes/streams. */
+/**
+ * Payload accepted by {@link Executor.insert}: row arrays/iterables/async-iterables
+ * OR raw formatted bytes/streams (`Uint8Array`, `string`, `ReadableStream`).
+ *
+ * @example
+ * ```ts
+ * await db.insert("events", [{ id: 1, kind: "signup" }]);
+ * await db.insert("events", '{"id":2,"kind":"click"}\n', { format: Format.JSONLines });
+ * ```
+ */
 export type InsertData =
   | InsertBodyInput
   | Iterable<InsertRow>
   | AsyncIterable<InsertRow | Uint8Array | string>;
 
-/** Options for insert(). */
+/**
+ * Per-call options for {@link Executor.insert}.
+ *
+ * @example
+ * ```ts
+ * await db.insert("events", rows, {
+ *   columns: ["id", "kind", "amount"],
+ *   batchSize: 5_000,
+ *   settings: { async_insert: true, wait_for_async_insert: true },
+ *   queryId: "ingest-batch-1",
+ * });
+ * ```
+ */
 export interface InsertOptions {
   /** Override target database for this insert. */
   database?: string;
@@ -64,6 +122,10 @@ export interface InsertOptions {
   params?: Readonly<Record<string, unknown>>;
   /** Extra HTTP headers for this request. */
   headers?: Readonly<Record<string, string>>;
+  /** Per-request CoordinatorDB engine SETTINGS (e.g. async_insert, wait_for_async_insert). */
+  settings?: Readonly<Record<string, SettingValue>>;
+  /** Query correlation ID sent in X-CoordinatorDB-Query-Id header. */
+  queryId?: string;
   /** Per-request timeout in milliseconds. */
   timeoutMs?: number;
   /** Optional AbortSignal for cancellation. */
@@ -73,38 +135,143 @@ export interface InsertOptions {
 }
 
 /**
- * Unified 5-method execution interface implemented identically by Client, Session, and Tx
- * (CLIENT_CONTRACT.md §9.2), allowing application and repository code to run transparently
- * statelessly, inside a stateful Session, or inside an ACID transaction.
+ * Unified 5-method execution interface implemented identically by `Client`,
+ * `Session`, and `Tx`, allowing application and repository code to run
+ * transparently statelessly, inside a stateful `Session`, or inside an ACID
+ * transaction.
+ *
+ * @example
+ * ```ts
+ * import { sql, type Executor } from "@coordinatordb/client";
+ *
+ * async function countByKind(ex: Executor, kind: string): Promise<bigint> {
+ *   const res = await ex.query(sql`SELECT count() FROM events WHERE kind = ${kind}`);
+ *   return res.scalar<bigint>();
+ * }
+ * ```
  */
 export interface Executor<TExport extends ExportResult = ExportResult> {
-  /** Executes a result-producing SQL query and returns a lazy O(1)-memory QueryResult<T>. */
+  /**
+   * Executes a result-producing SQL query and returns a lazy O(1)-memory {@link QueryResult}.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides (database, timeout, settings, queryId, signal).
+   * @returns Promise resolving to a streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const rows = await (
+   *   await ex.query<{ id: bigint; kind: string }>(
+   *     sql`SELECT id, kind FROM events WHERE kind = ${"purchase"}`
+   *   )
+   * ).all();
+   * ```
+   */
   query<T = Record<string, unknown>>(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<QueryResult<T>>;
 
-  /** Executes a DDL/DML/control statement (draining body to surface mid-stream errors). */
+  /**
+   * Executes a result-producing SQL query and hydrates every row via an ES class
+   * constructor or mapper function in O(1) streaming memory.
+   *
+   * @param ctorOrMapper - ES class constructor (`new Ctor(row)`) or mapper function (`(row) => U`).
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a typed streaming {@link QueryResult}.
+   * @example
+   * ```ts
+   * const labels = await (
+   *   await ex.queryAs((r) => `${r.kind}#${r.id}`, sql`SELECT id, kind FROM events`)
+   * ).all();
+   * ```
+   */
+  queryAs<U>(
+    ctorOrMapper: RowHydrator<U>,
+    sql: SqlInput,
+    params?: QueryParams,
+    options?: RequestOptions
+  ): Promise<QueryResult<U>>;
+
+  /**
+   * Executes a DDL, DML, or control statement and drains the response stream to
+   * surface mid-stream errors.
+   *
+   * @param sql - SQL statement string or composable {@link SqlFragment}.
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to {@link ExecResult} with execution metadata.
+   * @example
+   * ```ts
+   * const res = await ex.exec(sql`DELETE FROM events WHERE id = ${42}`);
+   * console.log(res.durationMs, res.endpoint);
+   * ```
+   */
   exec(
-    sql: string,
+    sql: SqlInput,
     params?: QueryParams,
     options?: RequestOptions
   ): Promise<ExecResult>;
 
-  /** Inserts row arrays/iterables or raw formatted bytes/streams into table (identifier safely quoted). */
+  /**
+   * Inserts row arrays/iterables (`Format.SQLValues` default) or raw formatted
+   * bytes/streams into a table (identifier safely quoted).
+   *
+   * @param table - Target table name (quoted automatically).
+   * @param data - Row iterable/async-iterable or raw bytes/string/`ReadableStream`.
+   * @param options - Optional columns, format, batchSize, settings, and request overrides.
+   * @returns Promise resolving to {@link InsertResult} with row and batch counts.
+   * @example
+   * ```ts
+   * const res = await ex.insert("events", [
+   *   { id: 1, kind: "signup" },
+   *   { id: 2, kind: "purchase" },
+   * ]);
+   * console.log(res.rowsSent);
+   * ```
+   */
   insert(
     table: string,
     data: InsertData,
     options?: InsertOptions
   ): Promise<InsertResult>;
 
-  /** Opens an O(1)-memory streaming Batch targeting a table name or INSERT INTO statement. */
+  /**
+   * Opens an O(1)-memory streaming {@link Batch} targeting a table name or
+   * explicit `INSERT INTO ...` statement.
+   *
+   * @param target - Table name (quoted automatically) or `INSERT INTO ...` prefix.
+   * @param options - Optional columns, `batchSize`, wire format, settings, and signal.
+   * @returns A new streaming {@link Batch} builder.
+   * @example
+   * ```ts
+   * const batch = ex.batch("events", { columns: ["id", "kind"], batchSize: 5_000 });
+   * await batch.append(1, "signup");
+   * const res = await batch.send();
+   * ```
+   */
   batch(target: string, options?: BatchOptions): Batch;
 
-  /** Streams arbitrary SQL output in any of the 23 CoordinatorDB formats without buffering. */
+  /**
+   * Streams arbitrary SQL output in any of the 23 CoordinatorDB formats without
+   * buffering the full response in memory.
+   *
+   * @param sql - SQL query string or composable {@link SqlFragment}.
+   * @param format - Target output format (e.g. `Format.Parquet`, `Format.JSONLines`).
+   * @param params - Optional positional `?` array or named `param_*` object.
+   * @param options - Optional per-request overrides.
+   * @returns Promise resolving to a streaming {@link ExportResult} (or `NodeExportResult` in Node.js).
+   * @example
+   * ```ts
+   * const exp = await ex.export(sql`SELECT * FROM events ORDER BY id`, Format.JSONLines);
+   * const bytes = await exp.bytes();
+   * ```
+   */
   export(
-    sql: string,
+    sql: SqlInput,
     format: FormatName,
     params?: QueryParams,
     options?: RequestOptions
@@ -211,6 +378,7 @@ export async function executeInsert(
         durationMs: resp.durationMs,
         httpStatus: resp.statusCode,
         inTransaction: resp.inTransaction,
+        queryId: resp.queryId,
       },
     });
   }
@@ -233,6 +401,8 @@ export async function executeInsert(
             timeoutMs: options.timeoutMs,
             format: rowFormat,
             headers: options.headers,
+            settings: options.settings,
+            queryId: options.queryId,
             signal: options.signal,
           });
         }
@@ -304,6 +474,7 @@ export async function executeInsert(
           durationMs: resp.durationMs,
           httpStatus: resp.statusCode,
           inTransaction: resp.inTransaction,
+          queryId: resp.queryId,
         },
       });
     }
@@ -321,6 +492,8 @@ export async function executeInsert(
       timeoutMs: options.timeoutMs,
       format: rowFormat,
       headers: options.headers,
+      settings: options.settings,
+      queryId: options.queryId,
       signal: options.signal,
     });
     try {

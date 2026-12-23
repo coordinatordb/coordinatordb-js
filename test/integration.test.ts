@@ -17,11 +17,13 @@ import {
   PermissionError,
   QueryResult,
   SqlError,
+  SqlFragment,
   UUID,
   connect,
   isClientError,
   isErrorCode,
   quoteIdentifier,
+  sql,
   type ClientOptions,
   type Executor,
   type FormatName,
@@ -1200,6 +1202,317 @@ describe("Live CoordinatorDB Integration Tests (Variant 3 Immutable Scoped Clien
       }
     } finally {
       await stopServer(authSrv);
+    }
+  });
+
+  it("supports live per-query SETTINGS (including async_insert), withQueryId, withCompression, and queryAs hydration", async (t) => {
+    if (!srv) return t.skip("no coordinator-db binary available");
+
+    class LiveEvent {
+      readonly id: bigint;
+      readonly kind: string;
+      readonly tag: string;
+      constructor(row: { id: bigint; kind: string }) {
+        this.id = row.id;
+        this.kind = row.kind;
+        this.tag = `${row.kind}:${row.id}`;
+      }
+    }
+
+    const hookQueryIds: Array<string | undefined> = [];
+    const root = connect({
+      addr: srv.httpURL,
+      hooks: {
+        onAfterResponse: (ev) => {
+          hookQueryIds.push(ev.queryId);
+        },
+      },
+    });
+    const tbl = uniqueName("js_live_v21");
+
+    try {
+      await root.exec(`CREATE TABLE ${tbl} (id UInt64, kind String) ORDER BY id`);
+
+      // 1. withSetting + withSettings + withQueryId + withCompression on live CoordinatorDB
+      const scoped = root
+        .withSetting("max_workers", 2)
+        .withSettings({ max_query_time: 30 })
+        .withQueryId("live-qid-root")
+        .withCompression(true);
+      assert.equal(scoped.transport, root.transport);
+
+      // Streaming INSERT with async_insert + wait_for_async_insert settings
+      const ins = await scoped.insert(
+        tbl,
+        [
+          { id: 1, kind: "signup" },
+          { id: 2, kind: "purchase" },
+        ],
+        {
+          settings: { async_insert: true, wait_for_async_insert: true },
+          queryId: "live-qid-insert",
+        }
+      );
+      assert.equal(ins.rowsSent, 2);
+      assert.equal(ins.meta().queryId, "live-qid-insert");
+
+      const batch = scoped.batch(tbl, {
+        columns: ["id", "kind"],
+        settings: { async_insert: true, wait_for_async_insert: true },
+        queryId: "live-qid-batch",
+      });
+      await batch.append(3, "upgrade");
+      const batchRes = await batch.send();
+      assert.equal(batchRes.rowsSent, 1);
+      assert.equal(batchRes.meta().queryId, "live-qid-batch");
+
+      // 2. Live queryAs with ES class + mapper function + ResponseMeta.queryId + hooks
+      const classRes = await scoped
+        .withReadOnly()
+        .queryAs(LiveEvent, `SELECT id, kind FROM ${tbl} ORDER BY id`);
+      assert.equal(classRes.meta().queryId, "live-qid-root");
+      const dtos = await classRes.all();
+      assert.equal(dtos.length, 3);
+      assert.ok(dtos.every((d) => d instanceof LiveEvent));
+      assert.deepEqual(
+        dtos.map((d) => d.tag),
+        ["signup:1", "purchase:2", "upgrade:3"]
+      );
+      assert.ok(hookQueryIds.includes("live-qid-root"));
+      assert.ok(hookQueryIds.includes("live-qid-insert"));
+      assert.ok(hookQueryIds.includes("live-qid-batch"));
+
+      // 3. Live Session & Tx inherit settings/compression/queryId, close cleanly (no settings on session_close=1!), and support queryAs
+      await scoped.session(async (sess) => {
+        const mapped = await (
+          await sess.queryAs(
+            (r) => `${String(r.kind).toUpperCase()}#${r.id}`,
+            `SELECT id, kind FROM ${tbl} ORDER BY id`,
+            undefined,
+            { queryId: "live-qid-session" }
+          )
+        ).all();
+        assert.deepEqual(mapped, ["SIGNUP#1", "PURCHASE#2", "UPGRADE#3"]);
+
+        await sess.transaction(async (tx) => {
+          const first = await (
+            await tx.queryAs(LiveEvent, `SELECT id, kind FROM ${tbl} WHERE id = ?`, [2])
+          ).one();
+          assert.ok(first instanceof LiveEvent);
+          assert.equal(first.tag, "purchase:2");
+        });
+      });
+
+      // 4. Live Web Fetch entrypoint with compression + settings + queryId + queryAs
+      const webScoped = web
+        .connect({ addr: srv.httpURL, compression: true })
+        .withSetting("max_workers", 2)
+        .withQueryId("live-qid-web");
+      try {
+        const res = await webScoped
+          .withReadOnly()
+          .queryAs(LiveEvent, `SELECT id, kind FROM ${tbl} WHERE id = ?`, [3]);
+        assert.equal(res.meta().queryId, "live-qid-web");
+        const ev = await res.one();
+        assert.ok(ev instanceof LiveEvent);
+        assert.equal(ev.tag, "upgrade:3");
+      } finally {
+        await webScoped.close();
+      }
+    } finally {
+      await root.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(tbl)}`).catch(() => {});
+      await root.close();
+    }
+  });
+
+  it("executes composable sql`...` fragments safely across Client, Session, Tx, Web, tricky identifiers, and injection payloads", async (t) => {
+    if (!srv) return t.skip("no coordinator-db binary available");
+
+    const db = connect({ addr: srv.httpURL });
+    const tbl = uniqueName("js_sql_builder");
+    const trickyTbl = `${uniqueName("js_tricky")} "q" \\ col`;
+    const trickyCol = 'note "a" \\ b';
+
+    const injection1 = `'; DROP TABLE ${quoteIdentifier(tbl)}; --`;
+    const injection2 = "\\'; SELECT 1; --";
+
+    class RowDto {
+      readonly id: bigint;
+      readonly kind: string;
+      readonly note: string;
+      constructor(row: { id: bigint; kind: string; note: string }) {
+        this.id = row.id;
+        this.kind = row.kind;
+        this.note = row.note;
+      }
+    }
+
+    try {
+      // 1. Client.exec with sql`...` and sql.ident
+      await db.exec(sql`
+        CREATE TABLE ${sql.ident(tbl)} (
+          id UInt64,
+          kind String,
+          amount Decimal(12, 2),
+          note String
+        ) ORDER BY id
+      `);
+
+      // Insert rows via sql`...` including injection payloads
+      await db.exec(sql`
+        INSERT INTO ${sql.ident(tbl)} (id, kind, amount, note) VALUES
+          (${1}, ${"signup"}, ${Decimal.parse("0.00")}, ${"welcome"}),
+          (${2}, ${"purchase"}, ${Decimal.parse("19.99")}, ${injection1}),
+          (${3}, ${"upgrade"}, ${Decimal.parse("49.50")}, ${injection2}),
+          (${4}, ${"refund"}, ${Decimal.parse("-19.99")}, ${"back"})
+      `);
+
+      // 2. Empty sql.where(...) returns all rows cleanly
+      const allRows = await (
+        await db.query<{ id: bigint; kind: string; note: string }>(sql`
+          SELECT id, kind, note
+          FROM ${sql.ident(tbl)}
+          ${sql.where(null, undefined, false, sql.empty)}
+          ORDER BY id
+        `)
+      ).all();
+      assert.equal(allRows.length, 4);
+      assert.equal(allRows[1].note, injection1);
+      assert.equal(allRows[2].note, injection2);
+
+      // 3. sql.where + sql.and + sql.or + sql.list + precedence on Client.query & Client.queryAs
+      const filtered = sql`
+        SELECT id, kind, note
+        FROM ${sql.ident(tbl)}
+        ${sql.where(
+          sql`id IN (${sql.list([1, 2, 3, 4])})`,
+          sql.or(sql`kind = ${"purchase"}`, sql`kind = ${"upgrade"}`),
+          sql.and(sql`amount > ${Decimal.parse("10.00")}`, sql`note != ${"nope"}`)
+        )}
+        ORDER BY id ${sql.raw("ASC")}
+      `;
+      assert.ok(filtered instanceof SqlFragment);
+
+      const queried = await (await db.query<{ id: bigint; kind: string; note: string }>(filtered)).all();
+      assert.deepEqual(
+        queried.map((r) => [r.id, r.kind]),
+        [
+          [2n, "purchase"],
+          [3n, "upgrade"],
+        ]
+      );
+      assert.equal(queried[0].note, injection1);
+      assert.equal(queried[1].note, injection2);
+
+      const hydrated = await (await db.queryAs(RowDto, filtered)).all();
+      assert.equal(hydrated.length, 2);
+      assert.ok(hydrated.every((r) => r instanceof RowDto));
+      assert.equal(hydrated[0].note, injection1);
+
+      // 4. Client.export with SqlFragment
+      const exp = await db.export(filtered, Format.JSONLines);
+      const expLines = new TextDecoder()
+        .decode(await exp.bytes())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { id: number | string; kind: string; note: string });
+      assert.equal(expLines.length, 2);
+      assert.equal(expLines[0].note, injection1);
+      assert.equal(expLines[1].note, injection2);
+
+      // 5. Session & Tx with sql`...`, sql.ident, sql.where, sql.list
+      await db.session(async (sess) => {
+        const sCount = await (
+          await sess.query(sql`
+            SELECT count()
+            FROM ${sql.ident(tbl)}
+            ${sql.where(sql`kind IN (${sql.list(["signup", "refund"])})`)}
+          `)
+        ).scalar<bigint>();
+        assert.equal(sCount, 2n);
+
+        const sKinds = await (
+          await sess.queryAs(
+            (r) => String(r.kind),
+            sql`SELECT kind FROM ${sql.ident(tbl)} WHERE id = ${2}`
+          )
+        ).all();
+        assert.deepEqual(sKinds, ["purchase"]);
+
+        const sExp = await sess.export(
+          sql`SELECT id FROM ${sql.ident(tbl)} WHERE id IN (${sql.list([1, 4])}) ORDER BY id`,
+          Format.CSV
+        );
+        assert.equal(new TextDecoder().decode(await sExp.bytes()).trim(), "1\n4");
+
+        await sess.transaction(async (tx) => {
+          await tx.exec(sql`
+            INSERT INTO ${sql.ident(tbl)} (id, kind, amount, note)
+            VALUES (${5}, ${"tx_row"}, ${Decimal.parse("7.25")}, ${injection1})
+          `);
+          const txRow = await (
+            await tx.queryAs(
+              RowDto,
+              sql`SELECT id, kind, note FROM ${sql.ident(tbl)} WHERE id = ${5}`
+            )
+          ).one();
+          assert.equal(txRow.kind, "tx_row");
+          assert.equal(txRow.note, injection1);
+
+          const txExp = await tx.export(
+            sql`SELECT kind FROM ${sql.ident(tbl)} WHERE id = ${5}`,
+            Format.JSONLines
+          );
+          const txLine = JSON.parse(new TextDecoder().decode(await txExp.bytes()).trim()) as {
+            kind: string;
+          };
+          assert.equal(txLine.kind, "tx_row");
+        });
+      });
+
+      // Verify committed tx row is visible on root client
+      const finalCount = await (
+        await db.query(sql`SELECT count() FROM ${sql.ident(tbl)}`)
+      ).scalar<bigint>();
+      assert.equal(finalCount, 5n);
+
+      // 6. Tricky quoted table & column identifiers with spaces, double quotes, and backslashes
+      await db.exec(sql`
+        CREATE TABLE ${sql.ident(trickyTbl)} (
+          id UInt64,
+          ${sql.ident(trickyCol)} String
+        ) ORDER BY id
+      `);
+      await db.exec(sql`
+        INSERT INTO ${sql.ident(trickyTbl)} (id, ${sql.ident(trickyCol)})
+        VALUES (${1}, ${injection2})
+      `);
+      const trickyRow = await (
+        await db.query<Record<string, unknown>>(sql`
+          SELECT id, ${sql.ident(trickyCol)}
+          FROM ${sql.ident("default", trickyTbl)}
+          WHERE ${sql.ident(trickyCol)} = ${injection2}
+        `)
+      ).one();
+      assert.equal(trickyRow.id, 1n);
+      assert.equal(trickyRow[trickyCol], injection2);
+
+      // 7. Web Fetch entrypoint with web.sql
+      const webDb = web.connect({ addr: srv.httpURL });
+      try {
+        const webRow = await (
+          await webDb.query<{ note: string }>(
+            web.sql`SELECT note FROM ${web.sql.ident(tbl)} WHERE id = ${2}`
+          )
+        ).one();
+        assert.equal(webRow.note, injection1);
+      } finally {
+        await webDb.close();
+      }
+    } finally {
+      await db.exec(sql`DROP TABLE IF EXISTS ${sql.ident(tbl)}`).catch(() => {});
+      await db.exec(sql`DROP TABLE IF EXISTS ${sql.ident(trickyTbl)}`).catch(() => {});
+      await db.close();
     }
   });
 });

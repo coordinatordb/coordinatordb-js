@@ -22,7 +22,22 @@ export type ServerErrorSubtype =
 /** Complete error subtype taxonomy across server, transport, and client errors. */
 export type ErrorSubtype = ServerErrorSubtype | "connection" | "client";
 
-/** Complete registry of all 147 stable CoordinatorDB engine error codes. */
+/**
+ * Complete registry of all 147 stable CoordinatorDB engine error codes.
+ *
+ * @example
+ * ```ts
+ * import { ErrorCode, isErrorCode } from "@coordinatordb/client";
+ *
+ * try {
+ *   await db.exec("SELECT * FROM missing_table");
+ * } catch (err) {
+ *   if (isErrorCode(err, ErrorCode.UnknownTable)) {
+ *     console.log("Table does not exist");
+ *   }
+ * }
+ * ```
+ */
 export const ErrorCode = {
   SQLError: 1000,
   SyntaxError: 1001,
@@ -337,12 +352,31 @@ const RETRYABLE_ERROR_CODES: ReadonlySet<number> = new Set<number>([
   ErrorCode.TimeoutExceeded,
 ]);
 
-/** Returns the symbolic uppercase CoordinatorDB error name (e.g. "UNKNOWN_TABLE") or "". */
+/**
+ * Returns the symbolic uppercase CoordinatorDB error name (e.g. `"UNKNOWN_TABLE"`)
+ * for a numeric error code, or `""` if unknown.
+ *
+ * @param code - Numeric CoordinatorDB engine error code.
+ * @returns Uppercase symbolic error name or `""`.
+ * @example
+ * ```ts
+ * errorCodeName(ErrorCode.UnknownTable); // "UNKNOWN_TABLE"
+ * ```
+ */
 export function errorCodeName(code: number): string {
   return ERROR_CODE_NAMES.get(code) ?? "";
 }
 
-/** Returns the broad ErrorCategory for a CoordinatorDB numeric error code. */
+/**
+ * Returns the broad {@link ErrorCategory} for a CoordinatorDB numeric error code.
+ *
+ * @param code - Numeric CoordinatorDB engine error code.
+ * @returns Broad error category (`"sql"`, `"format"`, `"io"`, `"constraint"`, `"server"`, `"resource_limit"`, or `"unknown"`).
+ * @example
+ * ```ts
+ * errorCodeCategory(ErrorCode.UniqueViolation); // "constraint"
+ * ```
+ */
 export function errorCodeCategory(code: number): ErrorCategory {
   switch (Math.floor(code / 1000)) {
     case 1:
@@ -363,8 +397,16 @@ export function errorCodeCategory(code: number): ErrorCategory {
 }
 
 /**
- * Deterministically classifies a CoordinatorDB server error into its v2 subtype
- * following the exact 8-tier top-to-bottom precedence in CLIENT_CONTRACT.md §9.5.
+ * Deterministically classifies a CoordinatorDB server error into its canonical
+ * {@link ServerErrorSubtype} using 8-tier top-to-bottom precedence.
+ *
+ * @param code - Numeric CoordinatorDB error code (`0` if unavailable).
+ * @param httpStatus - HTTP response status code (`0` if unavailable).
+ * @returns Classified {@link ServerErrorSubtype}.
+ * @example
+ * ```ts
+ * classifyServerError(ErrorCode.TransactionConflict, 409); // "transaction_conflict"
+ * ```
  */
 export function classifyServerError(code: number, httpStatus: number): ServerErrorSubtype {
   // 1. authentication
@@ -420,7 +462,23 @@ export type ClientErrorKind =
   | "INVALID_CONFIG"
   | "SESSION_BUSY";
 
-/** Client-side error (configuration, lifecycle, cursor strictness, or active session stream). */
+/**
+ * Client-side error thrown for configuration validation, closed resources,
+ * cursor strictness (`NO_ROWS`, `TOO_MANY_ROWS`), or concurrent session stream use.
+ *
+ * @example
+ * ```ts
+ * import { ClientError, isClientError } from "@coordinatordb/client";
+ *
+ * try {
+ *   await (await db.query("SELECT * FROM events WHERE id = ?", [999])).one();
+ * } catch (err) {
+ *   if (isClientError(err, "NO_ROWS")) {
+ *     console.log("Event not found");
+ *   }
+ * }
+ * ```
+ */
 export class ClientError extends Error {
   readonly kind: ClientErrorKind;
   readonly subtype = "client" as const;
@@ -467,7 +525,22 @@ export interface ConnectionErrorOptions {
   cause?: unknown;
 }
 
-/** Transport, DNS, TCP/TLS dial, socket timeout, or mid-stream EOF error. */
+/**
+ * Transport, DNS, TCP/TLS dial, socket timeout, or mid-stream EOF error.
+ *
+ * @example
+ * ```ts
+ * import { ConnectionError } from "@coordinatordb/client";
+ *
+ * try {
+ *   await db.ping();
+ * } catch (err) {
+ *   if (err instanceof ConnectionError) {
+ *     console.error(`endpoint=${err.endpoint} dialFailed=${err.dialFailed} timedOut=${err.timedOut}`);
+ *   }
+ * }
+ * ```
+ */
 export class ConnectionError extends Error {
   readonly dialFailed: boolean;
   readonly timedOut: boolean;
@@ -491,10 +564,29 @@ export interface CoordinatorErrorInit {
   raw?: string;
   httpStatus?: number;
   inTransaction?: boolean;
+  retryAfterMs?: number;
   cause?: unknown;
 }
 
-/** Structured error returned by a CoordinatorDB server. */
+/**
+ * Structured error returned by a CoordinatorDB server. Base class for
+ * {@link AuthenticationError}, {@link PermissionError},
+ * {@link TransactionConflictError}, {@link ConstraintViolationError},
+ * {@link RateLimitError}, {@link ClusterFailoverError}, and {@link SqlError}.
+ *
+ * @example
+ * ```ts
+ * import { CoordinatorError, ErrorCode } from "@coordinatordb/client";
+ *
+ * try {
+ *   await db.exec("SELECT * FROM missing_table");
+ * } catch (err) {
+ *   if (err instanceof CoordinatorError) {
+ *     console.error(`[${err.code} ${err.errorName}] ${err.serverMessage}`);
+ *   }
+ * }
+ * ```
+ */
 export class CoordinatorError extends Error {
   /** Stable CoordinatorDB numeric error code (0 if not parsed). */
   readonly code: number;
@@ -513,6 +605,9 @@ export class CoordinatorError extends Error {
 
   /** Server's X-CoordinatorDB-In-Transaction header value on session responses. */
   readonly inTransaction?: boolean;
+
+  /** Parsed HTTP Retry-After delay in milliseconds, when provided by the server. */
+  readonly retryAfterMs?: number;
 
   /** Canonical v2 server error subtype. */
   readonly subtype: ServerErrorSubtype;
@@ -538,6 +633,7 @@ export class CoordinatorError extends Error {
     this.raw = init.raw ?? msg;
     this.httpStatus = httpStatus;
     this.inTransaction = init.inTransaction;
+    this.retryAfterMs = init.retryAfterMs;
     this.subtype = subtypeOverride ?? classifyServerError(code, httpStatus);
     Object.setPrototypeOf(this, new.target.prototype);
   }
@@ -547,12 +643,33 @@ export class CoordinatorError extends Error {
     return errorCodeCategory(this.code);
   }
 
-  /** Reports whether this error matches the given CoordinatorDB numeric ErrorCode. */
+  /**
+   * Reports whether this error matches the given CoordinatorDB numeric {@link ErrorCode}.
+   *
+   * @param code - Numeric engine error code to test against.
+   * @returns `true` if `this.code === code`.
+   * @example
+   * ```ts
+   * if (err instanceof CoordinatorError && err.hasCode(ErrorCode.UnknownTable)) {
+   *   // handle missing table
+   * }
+   * ```
+   */
   hasCode(code: number): boolean {
     return this.code === code;
   }
 
-  /** Reports whether this error is transient and typically safe to retry. */
+  /**
+   * Reports whether this error is transient and typically safe to retry.
+   *
+   * @returns `true` for retryable engine codes or HTTP 409/503/504 responses.
+   * @example
+   * ```ts
+   * if (err instanceof CoordinatorError && err.isRetryable()) {
+   *   // schedule retry
+   * }
+   * ```
+   */
   isRetryable(): boolean {
     if (RETRYABLE_ERROR_CODES.has(this.code)) {
       return true;
@@ -561,7 +678,16 @@ export class CoordinatorError extends Error {
   }
 }
 
-/** Authentication failure (5007 AUTHENTICATION_REQUIRED, 5008 AUTHENTICATION_FAILED, HTTP 401). */
+/**
+ * Authentication failure (`5007 AUTHENTICATION_REQUIRED`, `5008 AUTHENTICATION_FAILED`, or HTTP 401).
+ *
+ * @example
+ * ```ts
+ * if (err instanceof AuthenticationError) {
+ *   console.error("Invalid CoordinatorDB credentials");
+ * }
+ * ```
+ */
 export class AuthenticationError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "authentication");
@@ -569,7 +695,16 @@ export class AuthenticationError extends CoordinatorError {
   }
 }
 
-/** Permission or read-only denial (1017 READ_ONLY, 1106 ACCESS_DENIED, HTTP 403). */
+/**
+ * Permission or read-only denial (`1017 READ_ONLY`, `1106 ACCESS_DENIED`, or HTTP 403).
+ *
+ * @example
+ * ```ts
+ * if (err instanceof PermissionError) {
+ *   console.error("Operation forbidden:", err.serverMessage);
+ * }
+ * ```
+ */
 export class PermissionError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "permission");
@@ -577,7 +712,17 @@ export class PermissionError extends CoordinatorError {
   }
 }
 
-/** MVCC transaction write conflict (1110 TRANSACTION_CONFLICT, HTTP 409). */
+/**
+ * MVCC transaction write conflict (`1110 TRANSACTION_CONFLICT` or HTTP 409).
+ * Automatically retried when using `db.transaction(fn, { retries: 3 })`.
+ *
+ * @example
+ * ```ts
+ * if (err instanceof TransactionConflictError) {
+ *   console.warn("MVCC write conflict, retry transaction");
+ * }
+ * ```
+ */
 export class TransactionConflictError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "transaction_conflict");
@@ -585,7 +730,16 @@ export class TransactionConflictError extends CoordinatorError {
   }
 }
 
-/** Integrity constraint violation (4000..4999: CHECK, UNIQUE, FOREIGN KEY). */
+/**
+ * Integrity constraint violation (`4000..4999`: `CHECK`, `UNIQUE`, `FOREIGN KEY`).
+ *
+ * @example
+ * ```ts
+ * if (err instanceof ConstraintViolationError) {
+ *   console.error("Constraint failed:", err.errorName);
+ * }
+ * ```
+ */
 export class ConstraintViolationError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "constraint_violation");
@@ -593,7 +747,17 @@ export class ConstraintViolationError extends CoordinatorError {
   }
 }
 
-/** Rate limit, concurrency limit, or timeout error (1091, 6000..6999, HTTP 503/504). */
+/**
+ * Rate limit, concurrency limit, or timeout error (`1091 TOO_MANY_PARTS`,
+ * `6000..6999`, or HTTP 503/504). Inspect `err.retryAfterMs` when provided.
+ *
+ * @example
+ * ```ts
+ * if (err instanceof RateLimitError) {
+ *   console.warn(`Rate limited; retry after ${err.retryAfterMs ?? 1000}ms`);
+ * }
+ * ```
+ */
 export class RateLimitError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "rate_limit");
@@ -601,7 +765,16 @@ export class RateLimitError extends CoordinatorError {
   }
 }
 
-/** Cluster metastore/shard failover error (5009, 5010, 5011). */
+/**
+ * Cluster metastore or shard failover error (`5009`, `5010`, `5011`).
+ *
+ * @example
+ * ```ts
+ * if (err instanceof ClusterFailoverError) {
+ *   console.warn("Cluster failover in progress:", err.errorName);
+ * }
+ * ```
+ */
 export class ClusterFailoverError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "cluster_failover");
@@ -609,7 +782,16 @@ export class ClusterFailoverError extends CoordinatorError {
   }
 }
 
-/** SQL syntax, schema, type, or semantic error (remaining 1000..1999). */
+/**
+ * SQL syntax, schema, type, or semantic error (remaining `1000..1999` codes).
+ *
+ * @example
+ * ```ts
+ * if (err instanceof SqlError) {
+ *   console.error(`SQL error [${err.code}]: ${err.serverMessage}`);
+ * }
+ * ```
+ */
 export class SqlError extends CoordinatorError {
   constructor(init: CoordinatorErrorInit) {
     super(init, "sql");
@@ -617,26 +799,116 @@ export class SqlError extends CoordinatorError {
   }
 }
 
-/** Reports whether err is a CoordinatorError with the given numeric ErrorCode. */
+/**
+ * Type guard reporting whether `err` is a {@link CoordinatorError} with the
+ * given numeric {@link ErrorCode}.
+ *
+ * @param err - Caught error value.
+ * @param code - CoordinatorDB numeric error code to check.
+ * @returns `true` if `err` is a `CoordinatorError` with `err.code === code`.
+ * @example
+ * ```ts
+ * if (isErrorCode(err, ErrorCode.UnknownTable)) {
+ *   await createTable();
+ * }
+ * ```
+ */
 export function isErrorCode(err: unknown, code: number): err is CoordinatorError {
   return err instanceof CoordinatorError && err.code === code;
 }
 
-/** Reports whether err is a ClientError with the given kind. */
+/**
+ * Type guard reporting whether `err` is a {@link ClientError} with the given
+ * {@link ClientErrorKind}.
+ *
+ * @param err - Caught error value.
+ * @param kind - Client error kind (`"NO_ROWS"`, `"TOO_MANY_ROWS"`, `"CLOSED"`, `"INVALID_CONFIG"`, `"SESSION_BUSY"`).
+ * @returns `true` if `err` is a `ClientError` with `err.kind === kind`.
+ * @example
+ * ```ts
+ * if (isClientError(err, "NO_ROWS")) {
+ *   return null;
+ * }
+ * ```
+ */
 export function isClientError(err: unknown, kind: ClientErrorKind): err is ClientError {
   return err instanceof ClientError && err.kind === kind;
+}
+
+const IMF_FIXDATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const RFC850_DATE_RE =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const ASCTIME_DATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+
+/**
+ * Parses an HTTP `Retry-After` header per RFC 9110 §10.2.3 into milliseconds.
+ * Supports non-negative integer delta-seconds (`"5"` -> `5000`) and IMF-fixdate /
+ * RFC 850 / asctime HTTP-date values (clamped to `>= 0` against `nowMs`).
+ * Returns `undefined` for empty, negative, or unparseable values.
+ *
+ * @param header - Raw `Retry-After` header value.
+ * @param nowMs - Optional reference epoch timestamp in ms (defaults to `Date.now()`).
+ * @returns Delay in milliseconds or `undefined`.
+ * @example
+ * ```ts
+ * parseRetryAfterMs("5"); // 5000
+ * ```
+ */
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  nowMs?: number
+): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    const ms = seconds * 1000;
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  let parsedMs: number;
+  if (IMF_FIXDATE_RE.test(trimmed) || RFC850_DATE_RE.test(trimmed)) {
+    parsedMs = Date.parse(trimmed);
+  } else if (ASCTIME_DATE_RE.test(trimmed)) {
+    parsedMs = Date.parse(`${trimmed} GMT`);
+  } else {
+    return undefined;
+  }
+
+  if (!Number.isFinite(parsedMs)) {
+    return undefined;
+  }
+  const now = nowMs ?? Date.now();
+  return Math.max(0, Math.round(parsedMs - now));
 }
 
 const ENGINE_ERROR_PATTERN = /CoordinatorDB::Exception\s+\[code=(\d+)\s+name=([A-Z0-9_]+)\]:\s*([\s\S]*)/;
 
 /**
  * Parses a CoordinatorDB HTTP error response body into the exact typed
- * CoordinatorError subclass matching CLIENT_CONTRACT.md §9.5.
+ * {@link CoordinatorError} subclass.
+ *
+ * @param statusCode - HTTP response status code.
+ * @param body - Raw server response body text.
+ * @param inTransaction - Optional `X-CoordinatorDB-In-Transaction` header flag.
+ * @param retryAfterMs - Optional parsed `Retry-After` delay in milliseconds.
+ * @returns Typed {@link CoordinatorError} subclass instance.
+ * @example
+ * ```ts
+ * const err = parseServerError(404, "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: missing");
+ * console.log(err instanceof SqlError, err.code); // true, 1002
+ * ```
  */
 export function parseServerError(
   statusCode: number,
   body: string,
-  inTransaction?: boolean
+  inTransaction?: boolean,
+  retryAfterMs?: number
 ): CoordinatorError {
   const trimmed = body.trim();
   const match = ENGINE_ERROR_PATTERN.exec(trimmed);
@@ -653,6 +925,7 @@ export function parseServerError(
       raw: trimmed,
       httpStatus: statusCode,
       inTransaction,
+      retryAfterMs,
     };
   } else {
     init = {
@@ -662,6 +935,7 @@ export function parseServerError(
       raw: trimmed,
       httpStatus: statusCode,
       inTransaction,
+      retryAfterMs,
     };
   }
 

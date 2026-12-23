@@ -40,9 +40,110 @@ const DEFAULT_META: ResponseMeta = {
 };
 
 /**
- * O(1)-memory streaming cursor over CoordinatorDB's tsv_with_column_names_and_types
- * response stream. Implements AsyncIterable<T> and Symbol.asyncDispose and provides
- * ergonomic collectors (all, one, first, scalar, column) plus ResponseMeta via meta().
+ * Class constructor accepting a decoded row object and returning `U`.
+ *
+ * @example
+ * ```ts
+ * class EventDto {
+ *   constructor(public readonly row: { id: bigint; kind: string }) {}
+ * }
+ * const ctor: RowConstructor<EventDto> = EventDto;
+ * ```
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type RowConstructor<U> = new (row: any) => U;
+
+/**
+ * Function mapping a decoded row `T` into `U`.
+ *
+ * @example
+ * ```ts
+ * const mapper: RowMapper<string> = (row) => `${row.kind}#${row.id}`;
+ * ```
+ */
+export type RowMapper<U, T = Record<string, unknown>> = (row: T) => U;
+
+/**
+ * Either an ES class constructor or a mapper function accepted by
+ * {@link QueryResult.as} and {@link Executor.queryAs}.
+ */
+export type RowHydrator<U, T = Record<string, unknown>> = RowConstructor<U> | RowMapper<U, T>;
+
+/**
+ * Normalizes an ES class constructor or row mapper function into a reusable
+ * O(1)-memory streaming mapper function.
+ *
+ * @param ctorOrMapper - ES class constructor (`new Ctor(row)`) or mapper function (`(row) => U`).
+ * @returns Reusable mapper function converting each decoded row to `U`.
+ * @example
+ * ```ts
+ * const hydrate = createRowHydrator((r) => ({ id: Number(r.id) }));
+ * ```
+ */
+export function createRowHydrator<U, T = Record<string, unknown>>(
+  ctorOrMapper: RowHydrator<U, T>
+): (row: T) => U {
+  if (typeof ctorOrMapper !== "function") {
+    throw createInvalidConfigError("row hydrator must be a class constructor or mapper function");
+  }
+  const src = Function.prototype.toString.call(ctorOrMapper).trimStart();
+  if (/^class[\s{]/.test(src)) {
+    const Ctor = ctorOrMapper as RowConstructor<U>;
+    const isBareClassWithoutCtor =
+      Object.getPrototypeOf(Ctor) === Function.prototype && !/\bconstructor\s*\(/.test(src);
+    return (row: T): U => {
+      const inst = new Ctor(row);
+      if (
+        isBareClassWithoutCtor &&
+        inst !== null &&
+        typeof inst === "object" &&
+        row !== null &&
+        typeof row === "object"
+      ) {
+        Object.assign(inst as object, row);
+      }
+      return inst;
+    };
+  }
+
+  let invokeWithNew = false;
+  return (row: T): U => {
+    if (invokeWithNew) {
+      return new (ctorOrMapper as RowConstructor<U>)(row);
+    }
+    try {
+      return (ctorOrMapper as RowMapper<U, T>)(row);
+    } catch (err) {
+      if (
+        err instanceof TypeError &&
+        /cannot be invoked without 'new'|class constructor/i.test(err.message)
+      ) {
+        invokeWithNew = true;
+        return new (ctorOrMapper as RowConstructor<U>)(row);
+      }
+      throw err;
+    }
+  };
+}
+
+interface CursorState {
+  closed: boolean;
+  eof: boolean;
+}
+
+/**
+ * O(1)-memory streaming cursor over CoordinatorDB's `tsv_with_column_names_and_types`
+ * response stream. Implements `AsyncIterable<T>` and `Symbol.asyncDispose` and
+ * provides ergonomic collectors (`all`, `one`, `first`, `scalar`, `column`),
+ * streaming row mapping (`map`, `as`), and {@link ResponseMeta} via `meta()`.
+ *
+ * @example
+ * ```ts
+ * const res = await db.query<{ id: bigint; kind: string }>("SELECT id, kind FROM events");
+ * for await (const row of res) {
+ *   console.log(row.id, row.kind);
+ * }
+ * ```
  */
 export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T> {
   private readonly tsv: TSVLineReader;
@@ -51,19 +152,20 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
   private readonly rawStrings: boolean;
   private readonly bigIntUInt64: boolean;
   private readonly _meta: ResponseMeta;
+  private readonly state: CursorState;
   private readonly onClose?: () => void;
-  private closed = false;
-  private eof = false;
+  private readonly rowMapper?: (row: unknown) => T;
 
   private constructor(
     tsv: TSVLineReader,
-    cols: string[],
-    colTypes: ColumnType[],
+    cols: readonly string[],
+    colTypes: readonly ColumnType[],
     rawStrings: boolean,
     bigIntUInt64: boolean,
     meta: ResponseMeta,
-    eof: boolean,
-    onClose?: () => void
+    state: CursorState,
+    onClose?: () => void,
+    rowMapper?: (row: unknown) => T
   ) {
     this.tsv = tsv;
     this.cols = cols;
@@ -71,8 +173,9 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     this.rawStrings = rawStrings;
     this.bigIntUInt64 = bigIntUInt64;
     this._meta = { ...meta };
-    this.eof = eof;
+    this.state = state;
     this.onClose = onClose;
+    this.rowMapper = rowMapper;
   }
 
   /** Creates a QueryResult cursor by reading and validating the two TSV header lines. */
@@ -102,7 +205,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
         const firstLine = await tsv.readLine();
         await tsv.close(0);
         if (firstLine === null) {
-          return new QueryResult<T>(tsv, [], [], rawStrings, bigIntUInt64, meta, true, notifyClose);
+          return new QueryResult<T>(
+            tsv,
+            [],
+            [],
+            rawStrings,
+            bigIntUInt64,
+            meta,
+            { closed: false, eof: true },
+            notifyClose
+          );
         }
         throw new Error(
           `coordinatordb: query returned headerless TSV (${JSON.stringify(contentType)}, first line ${JSON.stringify(UTF8_DECODER.decode(firstLine))}); remove explicit FORMAT clause or use export()`
@@ -112,7 +224,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
       const nameLine = await tsv.readLine();
       if (nameLine === null) {
         await tsv.close(0);
-        return new QueryResult<T>(tsv, [], [], rawStrings, bigIntUInt64, meta, true, notifyClose);
+        return new QueryResult<T>(
+          tsv,
+          [],
+          [],
+          rawStrings,
+          bigIntUInt64,
+          meta,
+          { closed: false, eof: true },
+          notifyClose
+        );
       }
       const names = parseTSVHeaderLine(nameLine);
 
@@ -124,7 +245,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
       const types = parseTSVHeaderLine(typeLine);
 
       const colTypes = names.map((name, idx) => parseColumnType(name, types[idx] ?? "String"));
-      return new QueryResult<T>(tsv, names, colTypes, rawStrings, bigIntUInt64, meta, false, notifyClose);
+      return new QueryResult<T>(
+        tsv,
+        names,
+        colTypes,
+        rawStrings,
+        bigIntUInt64,
+        meta,
+        { closed: false, eof: false },
+        notifyClose
+      );
     } catch (err) {
       await tsv.close(0).catch(() => {});
       notifyClose?.();
@@ -132,34 +262,132 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Response metadata (endpoint, durationMs, httpStatus, inTransaction). */
+  /**
+   * Returns transport and execution metadata (`endpoint`, `durationMs`,
+   * `httpStatus`, `inTransaction`, `queryId`).
+   *
+   * @returns Immutable {@link ResponseMeta} snapshot.
+   * @example
+   * ```ts
+   * const res = await db.query("SELECT 1");
+   * console.log(res.meta().endpoint, res.meta().durationMs);
+   * await res.close();
+   * ```
+   */
   meta(): ResponseMeta {
     return this._meta;
   }
 
-  /** Result column names in order. */
+  /**
+   * Returns result column names in wire order.
+   *
+   * @returns Array of column names.
+   * @example
+   * ```ts
+   * const res = await db.query("SELECT 1 AS a, 'x' AS b");
+   * console.log(res.columns()); // ["a", "b"]
+   * await res.close();
+   * ```
+   */
   columns(): string[] {
     return [...this.cols];
   }
 
-  /** Parsed CoordinatorDB type metadata for every result column. */
+  /**
+   * Returns parsed CoordinatorDB type metadata for every result column.
+   *
+   * @returns Array of parsed {@link ColumnType} descriptors.
+   * @example
+   * ```ts
+   * const res = await db.query("SELECT to_uint64(1) AS id");
+   * console.log(res.columnTypes()[0].databaseType); // "UInt64"
+   * await res.close();
+   * ```
+   */
   columnTypes(): ColumnType[] {
     return [...this.colTypes];
   }
 
-  /** Reads the next row as a positional array of decoded values, or null at EOF. */
-  async nextArray(): Promise<unknown[] | null> {
-    if (this.closed) {
+  /**
+   * Returns a lazy O(1)-memory streaming view over this cursor applying `mapper`
+   * to every row yielded by `next()`, `for await`, `all()`, `one()`, and `first()`.
+   *
+   * @param mapper - Pure transformation function applied lazily per row.
+   * @returns New {@link QueryResult} view yielding transformed rows of type `U`.
+   * @example
+   * ```ts
+   * const labels = await (await db.query<{ id: bigint; kind: string }>("SELECT id, kind FROM events"))
+   *   .map((r) => `${r.kind}#${r.id}`)
+   *   .all();
+   * ```
+   */
+  map<U>(mapper: (row: T) => U): QueryResult<U> {
+    if (typeof mapper !== "function") {
+      throw createInvalidConfigError("QueryResult.map() requires a mapper function");
+    }
+    if (this.state.closed) {
       throw createClosedError("QueryResult");
     }
-    if (this.eof) {
+    const prev = this.rowMapper;
+    const composed: (row: unknown) => U = prev
+      ? (row: unknown) => mapper(prev(row))
+      : (row: unknown) => mapper(row as T);
+    return new QueryResult<U>(
+      this.tsv,
+      this.cols,
+      this.colTypes,
+      this.rawStrings,
+      this.bigIntUInt64,
+      this._meta,
+      this.state,
+      this.onClose,
+      composed
+    );
+  }
+
+  /**
+   * Returns a lazy O(1)-memory streaming view hydrating each row using either an
+   * ES class constructor (`new Ctor(row)`) or a mapper function (`fn(row)`).
+   *
+   * @param ctor - ES class constructor or row mapper function.
+   * @returns New {@link QueryResult} view yielding hydrated `U` instances.
+   * @example
+   * ```ts
+   * class EventDto {
+   *   constructor(public readonly data: { id: bigint; kind: string }) {}
+   * }
+   * const events = await (await db.query("SELECT id, kind FROM events")).as(EventDto).all();
+   * ```
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  as<U>(ctor: (new (row: any) => U) | ((row: T) => U)): QueryResult<U> {
+    const hydrator = createRowHydrator<U, T>(ctor);
+    return this.map<U>(hydrator);
+  }
+
+  /**
+   * Reads the next row as a positional array of decoded values, or `null` at EOF.
+   *
+   * @returns Promise resolving to a column-ordered array or `null` at end-of-stream.
+   * @example
+   * ```ts
+   * const res = await db.query("SELECT id, kind FROM events");
+   * const tuple = await res.nextArray();
+   * await res.close();
+   * ```
+   */
+  async nextArray(): Promise<unknown[] | null> {
+    if (this.state.closed) {
+      throw createClosedError("QueryResult");
+    }
+    if (this.state.eof) {
       await this.close();
       return null;
     }
 
     const line = await this.tsv.readLine();
     if (line === null) {
-      this.eof = true;
+      this.state.eof = true;
       await this.close();
       return null;
     }
@@ -171,7 +399,18 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     return out;
   }
 
-  /** Reads the next row as an object keyed by column name, or null at EOF. */
+  /**
+   * Reads the next row as an object keyed by column name (or mapped via
+   * `map()`/`as()`), or `null` at EOF.
+   *
+   * @returns Promise resolving to the next row `T`, or `null` at end-of-stream.
+   * @example
+   * ```ts
+   * const res = await db.query<{ id: bigint }>("SELECT id FROM events");
+   * const first = await res.next();
+   * await res.close();
+   * ```
+   */
   async next(): Promise<T | null> {
     const arr = await this.nextArray();
     if (arr === null) return null;
@@ -179,10 +418,18 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     for (let i = 0; i < this.cols.length; i++) {
       obj[this.cols[i]] = arr[i];
     }
-    return obj as T;
+    return this.rowMapper ? this.rowMapper(obj) : (obj as T);
   }
 
-  /** Materializes all remaining rows into an array and closes the stream. */
+  /**
+   * Materializes all remaining rows into an array and automatically closes the stream.
+   *
+   * @returns Promise resolving to an array of all remaining rows.
+   * @example
+   * ```ts
+   * const rows = await (await db.query<{ id: bigint }>("SELECT id FROM events ORDER BY id")).all();
+   * ```
+   */
   async all<R = T>(): Promise<R[]> {
     const out: R[] = [];
     try {
@@ -197,7 +444,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Expects exactly one row and closes the stream; throws NO_ROWS or TOO_MANY_ROWS otherwise. */
+  /**
+   * Expects exactly one row and automatically closes the stream; throws
+   * `ClientError("NO_ROWS")` or `ClientError("TOO_MANY_ROWS")` otherwise.
+   *
+   * @returns Promise resolving to the single result row.
+   * @example
+   * ```ts
+   * const user = await (await db.query<{ id: bigint; name: string }>("SELECT id, name FROM users WHERE id = ?", [1])).one();
+   * ```
+   */
   async one<R = T>(): Promise<R> {
     try {
       const first = await this.next();
@@ -214,7 +470,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Returns the first row, or null when 0 rows, cleanly closing any remaining stream. */
+  /**
+   * Returns the first row, or `null` when the result has 0 rows, cleanly closing
+   * any remaining stream.
+   *
+   * @returns Promise resolving to the first row or `null`.
+   * @example
+   * ```ts
+   * const maybe = await (await db.query("SELECT * FROM events WHERE id = ?", [999])).first();
+   * ```
+   */
   async first<R = T>(): Promise<R | null> {
     try {
       const row = await this.next();
@@ -224,7 +489,16 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Expects a single-row result and returns column 0, closing the stream. */
+  /**
+   * Expects a single-row result and returns column 0, automatically closing the stream.
+   * Throws `ClientError("NO_ROWS")` or `ClientError("TOO_MANY_ROWS")` otherwise.
+   *
+   * @returns Promise resolving to the scalar value in column 0.
+   * @example
+   * ```ts
+   * const count = await (await db.query("SELECT count() FROM events")).scalar<bigint>();
+   * ```
+   */
   async scalar<S = unknown>(): Promise<S> {
     try {
       const first = await this.nextArray();
@@ -241,7 +515,17 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Collects all values of a single column by name or 0-based index and closes the stream. */
+  /**
+   * Collects all values of a single column by name or 0-based index and
+   * automatically closes the stream.
+   *
+   * @param nameOrIdx - Column name or 0-based column index.
+   * @returns Promise resolving to an array of values for that column.
+   * @example
+   * ```ts
+   * const ids = await (await db.query("SELECT id, kind FROM events ORDER BY id")).column<bigint>("id");
+   * ```
+   */
   async column<C = unknown>(nameOrIdx: string | number): Promise<C[]> {
     try {
       let colIdx: number;
@@ -259,7 +543,7 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
       } else {
         colIdx = this.cols.indexOf(nameOrIdx);
         if (colIdx < 0) {
-          if (this.eof && this.cols.length === 0) {
+          if (this.state.eof && this.cols.length === 0) {
             return [];
           }
           throw createInvalidConfigError(
@@ -280,12 +564,23 @@ export class QueryResult<T = Record<string, unknown>> implements AsyncIterable<T
     }
   }
 
-  /** Closes the stream, draining small tails so keep-alive connections are reused cleanly. */
+  /**
+   * Closes the stream, draining small tails so keep-alive connections are reused
+   * cleanly. Safe to call multiple times.
+   *
+   * @returns Promise resolving when the cursor is closed.
+   * @example
+   * ```ts
+   * const res = await db.query("SELECT * FROM large_table");
+   * const first = await res.next();
+   * await res.close();
+   * ```
+   */
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.state.closed) return;
+    this.state.closed = true;
     try {
-      await this.tsv.close(this.eof ? 0 : 512);
+      await this.tsv.close(this.state.eof ? 0 : 512);
     } finally {
       this.onClose?.();
     }

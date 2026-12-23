@@ -17,6 +17,7 @@ export {
   errorCodeName,
   isClientError,
   isErrorCode,
+  parseRetryAfterMs,
   parseServerError,
   type ClientErrorKind,
   type ConnectionErrorOptions,
@@ -45,13 +46,18 @@ export {
 export {
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_DATABASE,
+  DEFAULT_FAILOVER_COOLDOWN_MS,
   DEFAULT_HOST,
   DEFAULT_HTTPS_PORT,
   DEFAULT_HTTP_PORT,
   DEFAULT_SESSION_TIMEOUT_SEC,
   formatHostPort,
+  formatSettingValue,
+  formatSettingsRecord,
   normalizeOptions,
   parseDSN,
+  validateQueryId,
+  validateSettingName,
   type AuthOptions,
   type BatchOptions,
   type ClientOptions,
@@ -59,6 +65,7 @@ export {
   type NormalizedConfig,
   type RetryPolicy,
   type SessionOptions,
+  type SettingValue,
   type TLSOptions,
   type TxIsolationLevel,
   type TxOptions,
@@ -86,6 +93,13 @@ export {
   type RequestOptions,
 } from "./executor.js";
 export {
+  SqlFragment,
+  sql,
+  type SqlFragmentInput,
+  type SqlInput,
+  type SqlTag,
+} from "./sql-builder.js";
+export {
   bindPositional,
   extractInsertColumnList,
   formatHTTPParam,
@@ -112,6 +126,13 @@ export {
   type TSVCell,
 } from "./tsv.js";
 export {
+  EndpointHealthTracker,
+  HEADER_QUERY_ID,
+  HEADER_RETRY_AFTER,
+  isGzipContentEncoding,
+  resolveResponseQueryId,
+  shouldMarkEndpointUnhealthy,
+  type EndpointHealthState,
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertBodyInput,
@@ -123,8 +144,16 @@ export {
   type Transport,
 } from "./transport.js";
 export { createFetchTransport, FetchTransport } from "./transport-fetch.js";
-export { createRetryTransport } from "./retry.js";
-export { QueryResult, decodeCell, type QueryResultDecodeOptions } from "./rows.js";
+export { computeRetryDelayMs, createRetryTransport, sleepDelay } from "./retry.js";
+export {
+  QueryResult,
+  createRowHydrator,
+  decodeCell,
+  type QueryResultDecodeOptions,
+  type RowConstructor,
+  type RowHydrator,
+  type RowMapper,
+} from "./rows.js";
 export { Batch } from "./batch.js";
 export { Session } from "./session.js";
 export { Tx } from "./tx.js";

@@ -9,14 +9,126 @@ export const DEFAULT_HTTPS_PORT = 443;
 export const DEFAULT_DATABASE = "default";
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_SESSION_TIMEOUT_SEC = 60;
+export const DEFAULT_FAILOVER_COOLDOWN_MS = 5_000;
 
-/** HTTP Basic authentication credentials for CoordinatorDB users.xml. */
+/**
+ * Value types accepted for CoordinatorDB per-query engine `SETTINGS`.
+ *
+ * @example
+ * ```ts
+ * const settings: Record<string, SettingValue> = {
+ *   max_workers: 4,
+ *   async_insert: true,
+ *   max_query_time: 30,
+ * };
+ * ```
+ */
+export type SettingValue = string | number | boolean | bigint;
+
+const RESERVED_HTTP_QUERY_PARAMS = new Set([
+  "query",
+  "database",
+  "session_id",
+  "session_timeout",
+  "session_check",
+  "session_close",
+]);
+
+/** Validates a CoordinatorDB per-query setting name against empty/reserved HTTP query params. */
+export function validateSettingName(name: string): string {
+  if (typeof name !== "string" || !name.trim() || name !== name.trim() || /[\s\r\n\0]/.test(name)) {
+    throw createInvalidConfigError(`invalid setting name ${JSON.stringify(name)}`);
+  }
+  const lower = name.toLowerCase();
+  if (RESERVED_HTTP_QUERY_PARAMS.has(lower) || lower.startsWith("param_")) {
+    throw createInvalidConfigError(
+      `setting name ${JSON.stringify(name)} is reserved for HTTP protocol parameters`
+    );
+  }
+  return name;
+}
+
+/** Encodes a single per-query setting value matching CoordinatorDB http.rs semantics. */
+export function formatSettingValue(name: string, value: SettingValue): string {
+  if (typeof value === "boolean") {
+    return value ? "1" : "0";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw createInvalidConfigError(
+        `setting ${JSON.stringify(name)} must be a finite number (got ${value})`
+      );
+    }
+    return Object.is(value, -0) ? "0" : String(value);
+  }
+  if (typeof value === "bigint") {
+    return value.toString(10);
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  throw createInvalidConfigError(
+    `unsupported value type for setting ${JSON.stringify(name)}: ${typeof value}`
+  );
+}
+
+/** Validates and encodes a map of per-query settings into string wire values. */
+export function formatSettingsRecord(
+  settings?: Readonly<Record<string, SettingValue>>
+): Record<string, string> | undefined {
+  if (!settings) return undefined;
+  const keys = Object.keys(settings);
+  if (keys.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const k of keys) {
+    const validKey = validateSettingName(k);
+    out[validKey] = formatSettingValue(validKey, settings[k]);
+  }
+  return out;
+}
+
+/** Validates an X-CoordinatorDB-Query-Id correlation identifier (non-empty, no CR/LF/NUL). */
+export function validateQueryId(queryId: string): string {
+  if (typeof queryId !== "string" || !queryId.trim() || /[\r\n\0]/.test(queryId)) {
+    throw createInvalidConfigError(
+      `invalid queryId ${JSON.stringify(queryId)} (must be non-empty without CR, LF, or NUL)`
+    );
+  }
+  return queryId;
+}
+
+/**
+ * HTTP Basic authentication credentials for CoordinatorDB `users.xml`.
+ *
+ * @example
+ * ```ts
+ * const db = connect({
+ *   addr: "127.0.0.1:24702",
+ *   auth: { username: "analyst", password: "secret" },
+ * });
+ * ```
+ */
 export interface AuthOptions {
   username: string;
   password: string;
 }
 
-/** HTTPS / TLS verification and optional mTLS client certificate options (Node.js transport). */
+/**
+ * HTTPS / TLS verification and optional mTLS client certificate options
+ * (Node.js transport).
+ *
+ * @example
+ * ```ts
+ * const db = connect({
+ *   addr: "https://db.internal:24702",
+ *   tls: {
+ *     caFile: "/etc/ssl/certs/ca.pem",
+ *     clientCertFile: "/etc/ssl/certs/client.pem",
+ *     clientKeyFile: "/etc/ssl/private/client.key",
+ *   },
+ * });
+ * ```
+ */
 export interface TLSOptions {
   /** Force HTTPS even when addr omits "https://". */
   enabled?: boolean;
@@ -36,7 +148,19 @@ export interface TLSOptions {
   insecureSkipVerify?: boolean;
 }
 
-/** Automatic retry configuration for safe, idempotent operations (Ping and stateless ReadOnly GET). */
+/**
+ * Automatic retry configuration for safe, idempotent operations (`ping()` and
+ * stateless read-only `GET` queries). Honors HTTP `Retry-After` headers.
+ *
+ * @example
+ * ```ts
+ * const db = connect({
+ *   addr: "127.0.0.1:24702",
+ *   readOnly: true,
+ *   retry: { maxRetries: 3, initialBackoffMs: 100, maxBackoffMs: 2_000 },
+ * });
+ * ```
+ */
 export interface RetryPolicy {
   /** Maximum number of retry attempts after the initial call (0 disables retries). */
   maxRetries: number;
@@ -46,7 +170,21 @@ export interface RetryPolicy {
   maxBackoffMs?: number;
 }
 
-/** Strongly-typed configuration for a CoordinatorDB Client. */
+/**
+ * Strongly-typed configuration for a CoordinatorDB {@link Client}.
+ *
+ * @example
+ * ```ts
+ * const db = connect({
+ *   addrs: ["10.0.0.1:24702", "10.0.0.2:24702"],
+ *   database: "analytics",
+ *   auth: { username: "analyst", password: "secret" },
+ *   queryTimeoutMs: 15_000,
+ *   compression: true,
+ *   settings: { max_workers: 4 },
+ * });
+ * ```
+ */
 export interface ClientOptions {
   /** Primary server address ("host:port", "host", "http://host:port", or "https://host:port"). */
   addr?: string;
@@ -74,6 +212,17 @@ export interface ClientOptions {
   clientName?: string;
   /** Extra HTTP headers sent on every request (e.g. reverse-proxy auth, traceparent). */
   headers?: Readonly<Record<string, string>>;
+  /** Default CoordinatorDB per-query engine SETTINGS emitted as URL query parameters. */
+  settings?: Readonly<Record<string, SettingValue>>;
+  /** Enable optional HTTP response gzip compression (Accept-Encoding: gzip). */
+  compression?: boolean;
+  /** Default X-CoordinatorDB-Query-Id correlation header value. */
+  queryId?: string;
+  /**
+   * Cooldown duration in ms before re-trying an unhealthy endpoint in multi-endpoint
+   * clusters (default 5000ms when multiple endpoints are configured; 0 disables cooldown).
+   */
+  failoverCooldownMs?: number;
   /** Lifecycle observability hooks executed in registration order. */
   hooks?: ClientHooks | readonly ClientHooks[];
   /** Optional automatic retry policy for Ping and stateless ReadOnly GET queries. */
@@ -90,7 +239,19 @@ export interface ClientOptions {
   wrapTransport?: (inner: Transport) => Transport;
 }
 
-/** Options for streaming Batch inserts. */
+/**
+ * Options for streaming {@link Batch} inserts opened via `db.batch()`,
+ * `session.batch()`, or `tx.batch()`.
+ *
+ * @example
+ * ```ts
+ * const batch = db.batch("events", {
+ *   columns: ["id", "kind", "amount"],
+ *   batchSize: 5_000,
+ *   settings: { async_insert: true, wait_for_async_insert: true },
+ * });
+ * ```
+ */
 export interface BatchOptions {
   /** Override target database for the batch. */
   database?: string;
@@ -104,11 +265,27 @@ export interface BatchOptions {
   format?: typeof import("./formats.js").Format.SQLValues | typeof import("./formats.js").Format.TSV;
   /** Extra HTTP headers for batch INSERT requests. */
   headers?: Readonly<Record<string, string>>;
+  /** Per-request CoordinatorDB engine SETTINGS (e.g. async_insert, wait_for_async_insert). */
+  settings?: Readonly<Record<string, SettingValue>>;
+  /** Correlation ID sent in X-CoordinatorDB-Query-Id header. */
+  queryId?: string;
   /** Optional AbortSignal for cancellation. */
   signal?: AbortSignal;
 }
 
-/** Options for opening a stateful server-side HTTP Session. */
+/**
+ * Options for opening a stateful server-side HTTP {@link Session}.
+ *
+ * @example
+ * ```ts
+ * await db.session(
+ *   async (sess) => {
+ *     await sess.set("max_query_time", 30);
+ *   },
+ *   { database: "analytics", timeoutSec: 120 }
+ * );
+ * ```
+ */
 export interface SessionOptions {
   /** Explicit session_id (1–128 ASCII chars from [A-Za-z0-9._-]); random UUIDv4 if omitted. */
   id?: string;
@@ -125,7 +302,20 @@ export interface SessionOptions {
 /** Supported CoordinatorDB MVCC isolation levels (Snapshot Isolation / Repeatable Read). */
 export type TxIsolationLevel = "DEFAULT" | "REPEATABLE READ" | "SNAPSHOT";
 
-/** Options for starting an interactive MVCC Transaction. */
+/**
+ * Options for starting an interactive MVCC {@link Tx} via `db.transaction()`
+ * or `db.beginTransaction()`.
+ *
+ * @example
+ * ```ts
+ * await db.transaction(
+ *   async (tx) => {
+ *     await tx.exec("INSERT INTO events VALUES (?, ?)", [1, "purchase"]);
+ *   },
+ *   { retries: 3, retryInitialBackoffMs: 50 }
+ * );
+ * ```
+ */
 export interface TxOptions {
   /** Override target database for the transaction. */
   database?: string;
@@ -180,6 +370,10 @@ export interface NormalizedConfig {
   readonly pathPrefix: string;
   readonly clientName: string;
   readonly headers: Readonly<Record<string, string>>;
+  readonly settings: Readonly<Record<string, string>>;
+  readonly compression: boolean;
+  readonly queryId?: string;
+  readonly failoverCooldownMs: number;
   readonly maxIdleConns: number;
   readonly maxConnsPerHost: number;
   readonly fetchImpl?: typeof globalThis.fetch;
@@ -324,7 +518,17 @@ function parseEndpointAddr(
   };
 }
 
-/** Validates and normalizes ClientOptions into an immutable NormalizedConfig. */
+/**
+ * Validates and normalizes {@link ClientOptions} into an immutable {@link NormalizedConfig}.
+ *
+ * @param opts - Raw user-supplied client options.
+ * @returns Normalized, validated configuration object.
+ * @example
+ * ```ts
+ * const cfg = normalizeOptions({ addr: "127.0.0.1:24702", database: "analytics" });
+ * console.log(cfg.endpoints[0].baseURL);
+ * ```
+ */
 export function normalizeOptions(opts: ClientOptions = {}): NormalizedConfig {
   const rawAddrs: string[] = [];
   if (opts.addr && opts.addr.trim()) {
@@ -402,6 +606,20 @@ export function normalizeOptions(opts: ClientOptions = {}): NormalizedConfig {
     }
   }
 
+  const settings = formatSettingsRecord(opts.settings) ?? {};
+  const queryId = opts.queryId !== undefined ? validateQueryId(opts.queryId) : undefined;
+  let failoverCooldownMs: number;
+  if (opts.failoverCooldownMs !== undefined) {
+    if (!Number.isFinite(opts.failoverCooldownMs) || opts.failoverCooldownMs < 0) {
+      throw createInvalidConfigError(
+        `failoverCooldownMs must be >= 0 (got ${opts.failoverCooldownMs})`
+      );
+    }
+    failoverCooldownMs = opts.failoverCooldownMs;
+  } else {
+    failoverCooldownMs = endpoints.length > 1 ? DEFAULT_FAILOVER_COOLDOWN_MS : 0;
+  }
+
   return {
     scheme: primary.scheme,
     host: primary.host,
@@ -419,6 +637,10 @@ export function normalizeOptions(opts: ClientOptions = {}): NormalizedConfig {
     pathPrefix: primary.pathPrefix,
     clientName,
     headers,
+    settings,
+    compression: Boolean(opts.compression),
+    queryId,
+    failoverCooldownMs,
     maxIdleConns: opts.maxIdleConns && opts.maxIdleConns > 0 ? opts.maxIdleConns : 64,
     maxConnsPerHost: opts.maxConnsPerHost && opts.maxConnsPerHost > 0 ? opts.maxConnsPerHost : 0,
     fetchImpl: opts.fetch,
@@ -427,7 +649,15 @@ export function normalizeOptions(opts: ClientOptions = {}): NormalizedConfig {
 
 /**
  * Parses a canonical CoordinatorDB DSN URL (single-node or multi-host cluster)
- * into strongly-typed ClientOptions matching spec/CLIENT_CONTRACT.md.
+ * into strongly-typed {@link ClientOptions}.
+ *
+ * @param dsn - DSN URL string (e.g. `"coordinatordb://user:pass@host:24702/db?read_only=true"`).
+ * @returns Parsed {@link ClientOptions} object.
+ * @example
+ * ```ts
+ * const opts = parseDSN("coordinatordb://analyst:secret@127.0.0.1:24702/analytics?compression=true");
+ * const db = connect(opts);
+ * ```
  */
 export function parseDSN(dsn: string): ClientOptions {
   const trimmed = dsn.trim();
@@ -598,6 +828,13 @@ export function parseDSN(dsn: string): ClientOptions {
       case "clientname":
       case "client_name":
         opts.clientName = val;
+        break;
+      case "compression":
+        opts.compression = parseBoolOption(rawKey, val);
+        break;
+      case "failovercooldown":
+      case "failover_cooldown":
+        opts.failoverCooldownMs = parseDurationMsOption(rawKey, val);
         break;
       default:
         throw createInvalidConfigError(`unknown DSN parameter ${JSON.stringify(rawKey)}`);
@@ -791,6 +1028,8 @@ const CANONICAL_DSN_KEYS = new Set([
   "read_only",
   "path_prefix",
   "client_name",
+  "compression",
+  "failover_cooldown",
 ]);
 
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;

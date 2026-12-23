@@ -2,6 +2,7 @@ import { CoordinatorError } from "./errors.js";
 import type { RetryPolicy } from "./options.js";
 import {
   isAbortError,
+  nowMs,
   type ExecuteRequest,
   type ExecuteResponse,
   type InsertRequest,
@@ -11,7 +12,7 @@ import {
   type Transport,
 } from "./transport.js";
 
-/** Wraps inner Transport with exponential-backoff + full-jitter retries for safe operations. */
+/** Wraps inner Transport with exponential-backoff + full-jitter + Retry-After retries for safe operations. */
 export function createRetryTransport(inner: Transport, policy: RetryPolicy): Transport {
   if (!policy || policy.maxRetries <= 0) {
     return inner;
@@ -33,10 +34,23 @@ class RetryTransport implements Transport {
   ) {}
 
   async ping(signal?: AbortSignal, opts?: PingOptions): Promise<PingResult> {
+    const deadline = opts?.timeoutMs && opts.timeoutMs > 0 ? nowMs() + opts.timeoutMs : undefined;
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (attempt > 0) {
-        await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, signal);
+        const delayMs = computeRetryDelayMs(
+          attempt,
+          this.initialBackoffMs,
+          this.maxBackoffMs,
+          lastErr
+        );
+        if (deadline !== undefined) {
+          const remaining = deadline - nowMs();
+          if (remaining <= 0 || delayMs >= remaining) {
+            throw lastErr;
+          }
+        }
+        await sleepDelay(delayMs, signal);
       }
       try {
         return await this.inner.ping(signal, opts);
@@ -55,10 +69,23 @@ class RetryTransport implements Transport {
     if (!req.readOnly || req.session) {
       return this.inner.execute(req);
     }
+    const deadline = req.timeoutMs && req.timeoutMs > 0 ? nowMs() + req.timeoutMs : undefined;
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (attempt > 0) {
-        await sleepBackoff(attempt, this.initialBackoffMs, this.maxBackoffMs, req.signal);
+        const delayMs = computeRetryDelayMs(
+          attempt,
+          this.initialBackoffMs,
+          this.maxBackoffMs,
+          lastErr
+        );
+        if (deadline !== undefined) {
+          const remaining = deadline - nowMs();
+          if (remaining <= 0 || delayMs >= remaining) {
+            throw lastErr;
+          }
+        }
+        await sleepDelay(delayMs, req.signal);
       }
       try {
         return await this.inner.execute(req);
@@ -98,23 +125,36 @@ export function isRetryableTransportError(err: unknown, signal?: AbortSignal): b
   return err instanceof Error;
 }
 
-/** Sleeps with exponential backoff and jitter in [delay/2, delay], honoring AbortSignal. */
-export function sleepBackoff(
+/**
+ * Computes the next retry delay in ms, honoring CoordinatorError.retryAfterMs
+ * when present (bounded by maxMs) and falling back to exponential backoff with jitter.
+ */
+export function computeRetryDelayMs(
   attempt: number,
   initialMs: number,
   maxMs: number,
-  signal?: AbortSignal
-): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  err?: unknown
+): number {
+  if (err instanceof CoordinatorError && err.retryAfterMs !== undefined) {
+    const clamped = Math.max(0, err.retryAfterMs);
+    return maxMs > 0 ? Math.min(clamped, maxMs) : clamped;
   }
   let delay = initialMs;
   for (let i = 1; i < attempt && delay < maxMs; i++) {
     delay = Math.min(maxMs, delay * 2);
   }
   const half = delay / 2;
-  const jittered = Math.round(half + Math.random() * half);
+  return Math.round(half + Math.random() * half);
+}
 
+/** Sleeps for delayMs milliseconds, aborting immediately if AbortSignal fires. */
+export function sleepDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
       clearTimeout(timer);
@@ -123,10 +163,22 @@ export function sleepBackoff(
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
-    }, jittered);
+    }, delayMs);
     if (typeof (timer as { unref?: () => void }).unref === "function") {
       (timer as { unref: () => void }).unref();
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** Sleeps with exponential backoff and jitter in [delay/2, delay], honoring AbortSignal. */
+export function sleepBackoff(
+  attempt: number,
+  initialMs: number,
+  maxMs: number,
+  signal?: AbortSignal,
+  err?: unknown
+): Promise<void> {
+  const delayMs = computeRetryDelayMs(attempt, initialMs, maxMs, err);
+  return sleepDelay(delayMs, signal);
 }

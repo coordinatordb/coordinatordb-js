@@ -112,7 +112,8 @@ try {
 
 | Method | Return Type | Purpose |
 | --- | --- | --- |
-| `query<T>(sql, params?, options?)` | `Promise<QueryResult<T>>` | Lazy O(1) streaming cursor (`for await`, `all`, `one`, `first`, `scalar`, `column`, `columns`, `columnTypes`, `meta`, `close`) |
+| `query<T>(sql, params?, options?)` | `Promise<QueryResult<T>>` | Lazy O(1) streaming cursor (`for await`, `map`, `as`, `all`, `one`, `first`, `scalar`, `column`, `columns`, `columnTypes`, `meta`, `close`) |
+| `queryAs<U>(ctorOrMapper, sql, params?, options?)` | `Promise<QueryResult<U>>` | Lazy O(1) streaming query hydrating every row via an ES class constructor or mapper function |
 | `exec(sql, params?, options?)` | `Promise<ExecResult>` | Execute DDL/DML/control SQL (drains body to catch mid-stream HTTP 200 errors) |
 | `insert(table, data, options?)` | `Promise<InsertResult>` | Stream row arrays/iterables (`Format.SQLValues` default) OR raw bytes/streams (`Parquet`, `JSONLines`, `CSV`, `ArrowStream`, `XLSX`, etc.) |
 | `batch(target, options?)` | `Batch` | O(1)-memory chunked batch builder (`append`, `appendObject`, `flush`, `send`, `abort`, `rowsSent`) |
@@ -134,13 +135,65 @@ async function countByKind(ex: Executor, kind: string): Promise<bigint> {
 - **Plain object** (`{ min: 10 }`) → HTTP `param_<name>` named parameters (`{min:UInt64}`, `:min`, `@min`).
 - Mix both in one query via `options.args` and `options.params`.
 
-### Rich Result Objects & `ResponseMeta`
+### Safe Composable SQL (`sql`)
 
-- **`QueryResult<T>`** — lazy O(1) streaming cursor (`for await (const row of res)`) plus collectors that automatically close the stream: `all()`, `one()`, `first()`, `scalar()`, `column(nameOrIdx)`, `columns()`, `columnTypes()`, `meta()`, `close()`.
-- **`ExecResult`** — `endpoint`, `durationMs`, `httpStatus`, `inTransaction`, `meta()`.
+Use the `` sql`...` `` tagged template builder (exported from both `@coordinatordb/client` and `@coordinatordb/client/web`) to compose dynamic queries safely across `Client`, `Session`, and `Tx`:
+
+```ts
+import { Decimal, sql } from "@coordinatordb/client";
+
+const filter = sql.where(
+  sql`kind IN (${sql.list(["purchase", "upgrade"])})`,
+  minAmount ? sql`amount >= ${Decimal.parse(minAmount)}` : null,
+  sql.or(sql`region = ${"us"}`, sql`region = ${"eu"}`)
+);
+
+const query = sql`
+  SELECT id, kind, amount
+  FROM ${sql.ident("analytics", "events")}
+  ${filter}
+  ORDER BY id ${ascending ? sql.raw("ASC") : sql.raw("DESC")}
+`;
+
+const rows = await (await db.query(query)).all();
+```
+
+- Interpolated values are automatically formatted as exact, escaped CoordinatorDB SQL literals; nested `SqlFragment` values are spliced directly.
+- `sql.ident(...parts)` safely quotes identifiers (escaping both `\` and `"`) and joins qualified names with `.`.
+- `sql.list(values)` formats non-empty `IN (...)` lists and rejects empty iterables.
+- `sql.join(fragments, sep)`, `sql.and(...)`, `sql.or(...)`, and `sql.where(...)` automatically skip `null`, `undefined`, `false`, and `sql.empty`, and parenthesize multi-branch `AND`/`OR` predicates to preserve boolean precedence.
+- `sql.value(v)` explicitly formats a single literal; `sql.raw(text)` explicitly opts in for trusted SQL keywords (`ASC`/`DESC`).
+
+### Rich Result Objects, `ResponseMeta` & Typed Row Hydration
+
+- **`QueryResult<T>`** — lazy O(1) streaming cursor (`for await (const row of res)`) with streaming row mapping (`map(fn)`, `as(ClassOrFn)`) plus collectors that automatically close the stream: `all()`, `one()`, `first()`, `scalar()`, `column(nameOrIdx)`, `columns()`, `columnTypes()`, `meta()`, `close()`.
+- **`ExecResult`** — `endpoint`, `durationMs`, `httpStatus`, `inTransaction`, `queryId`, `meta()`.
 - **`InsertResult`** — `rowsSent`, `batches`, `endpoint`, `durationMs`, `meta()`.
 - **`ExportResult`** — `stream()`, `bytes()`, `writeTo(WritableStream)`, `saveTo(path)` *(Node.js only)*, `meta()`, `close()`.
 - **`PingResult`** — `ok`, `message`, `latencyMs`, `endpoint`.
+- **`ResponseMeta`** — `{ endpoint, durationMs, httpStatus, inTransaction?, queryId? }`.
+
+```ts
+class EventDto {
+  readonly id: bigint;
+  readonly kind: string;
+  constructor(row: { id: bigint; kind: string }) {
+    this.id = row.id;
+    this.kind = row.kind;
+  }
+}
+
+// Stream typed DTO instances directly from Client, Session, or Tx
+const events = await (
+  await db.queryAs(EventDto, "SELECT id, kind FROM events ORDER BY id")
+).all();
+
+// Or chain streaming map() / as() on any QueryResult in O(1) memory
+const labels = await (await db.query("SELECT id, kind FROM events"))
+  .as(EventDto)
+  .map((e) => `${e.kind}#${e.id}`)
+  .all();
+```
 
 ---
 
@@ -153,21 +206,31 @@ const analytics = db
   .withDatabase("analytics")
   .withReadOnly()
   .withTimeout(15_000)
+  .withSetting("max_workers", 4)
+  .withSettings({ max_query_time: 30 })
+  .withCompression(true) // Accept-Encoding: gzip + O(1) streaming gunzip
+  .withQueryId("req-42") // X-CoordinatorDB-Query-Id header + ResponseMeta.queryId
   .withHeader("X-Request-Id", "req-42")
   .withRawStrings() // decode String/FixedString as lossless Uint8Array
   .withHook({
-    onBeforeRequest: (ev) => console.log("->", ev.method, ev.endpoint, ev.database),
-    onAfterResponse: (ev) => console.log("<-", ev.httpStatus, `${ev.durationMs.toFixed(1)}ms`),
-    onError: (ev) => console.error("!!", ev.error),
+    onBeforeRequest: (ev) => console.log("->", ev.method, ev.endpoint, ev.queryId),
+    onAfterResponse: (ev) => console.log("<-", ev.httpStatus, ev.queryId, `${ev.durationMs.toFixed(1)}ms`),
+    onError: (ev) => console.error("!!", ev.queryId, ev.error),
   });
 
 const payload = await (await analytics.query("SELECT blob FROM files LIMIT 1")).scalar<Uint8Array>();
+
+// Per-request settings & queryId overrides work on query(), exec(), export(), insert(), and batch()
+await db.insert("events", [{ id: 1, kind: "click" }], {
+  settings: { async_insert: true, wait_for_async_insert: true },
+  queryId: "ingest-batch-1",
+});
 
 // Non-owning close: closes only the clone without tearing down db's pool
 await analytics.close();
 ```
 
-Available modifiers: `withDatabase(db)`, `withReadOnly(ro = true)`, `withTimeout(ms)`, `withHeaders(headers)`, `withHeader(name, value)`, `withHook(hook)`, `withRawStrings(raw = true)`.
+Available modifiers: `withDatabase(db)`, `withReadOnly(ro = true)`, `withTimeout(ms)`, `withHeaders(headers)`, `withHeader(name, value)`, `withSetting(name, value)`, `withSettings(settings)`, `withCompression(enabled = true)`, `withQueryId(id)`, `withHook(hook)`, `withRawStrings(raw = true)`.
 
 ---
 
@@ -283,7 +346,7 @@ try {
   } else if (err instanceof ConstraintViolationError) {
     // 4000..4999 (CHECK, UNIQUE, FOREIGN KEY)
   } else if (err instanceof RateLimitError) {
-    // 1091 TOO_MANY_PARTS, 6000..6999, or HTTP 503/504
+    // 1091 TOO_MANY_PARTS, 6000..6999, or HTTP 503/504 (err.retryAfterMs parsed from Retry-After)
   } else if (err instanceof ClusterFailoverError) {
     // 5009/5010/5011
   } else if (err instanceof SqlError) {
@@ -326,8 +389,12 @@ coordinatordb+https://...
 | `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `clientName` | `client_name` | `coordinatordb-js/<version>` | `User-Agent` recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `settings` | — | *(none)* | Default CoordinatorDB per-query `SETTINGS` emitted as URL query params (never on `session_close=1`). |
+| `compression` | `compression` | `false` | Send `Accept-Encoding: gzip` and transparently gunzip responses (`node:zlib` in Node, `DecompressionStream` in Web). |
+| `queryId` | — | *(none)* | Default `X-CoordinatorDB-Query-Id` correlation header value. |
+| `failoverCooldownMs` | `failover_cooldown` | `5000` *(multi-host)* / `0` *(single)* | Health-aware endpoint cooldown circuit breaker duration in ms (`0` disables cooldown). |
 | `hooks` | — | *(none)* | `ClientHooks` (`onBeforeRequest`, `onAfterResponse`, `onError`). |
-| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()` (honors HTTP `Retry-After`). |
 | `transport` / `wrapTransport` | — | Node HTTP/1.1 or Fetch | Custom or wrapped `Transport` (`createNodeTransport` / `createFetchTransport`). |
 
 ---

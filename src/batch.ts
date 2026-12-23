@@ -1,7 +1,11 @@
 import { createClosedError, createInvalidConfigError } from "./errors.js";
 import { buildInsertPrefix } from "./executor.js";
 import { Format } from "./formats.js";
-import type { BatchOptions } from "./options.js";
+import {
+  formatSettingsRecord,
+  validateQueryId,
+  type BatchOptions,
+} from "./options.js";
 import { InsertResult, type ResponseMeta } from "./results.js";
 import {
   extractInsertColumnList,
@@ -24,8 +28,18 @@ export interface BatchSubmitter {
 }
 
 /**
- * O(1)-memory streaming batch INSERT builder backed by a Web TransformStream,
- * avoiding TOO_MANY_PARTS on MergeColumns tables.
+ * O(1)-memory streaming batch INSERT builder backed by a Web `TransformStream`,
+ * avoiding `TOO_MANY_PARTS` on MergeColumns tables.
+ *
+ * @example
+ * ```ts
+ * const batch = db.batch("events", { columns: ["id", "kind"], batchSize: 5_000 });
+ * for (let i = 1; i <= 10_000; i++) {
+ *   await batch.append(i, "purchase");
+ * }
+ * const res = await batch.send();
+ * console.log(`Sent ${res.rowsSent} rows in ${res.batches} batches`);
+ * ```
  */
 export class Batch {
   private readonly submitter: BatchSubmitter;
@@ -36,6 +50,8 @@ export class Batch {
   private readonly database: string;
   private readonly timeoutMs?: number;
   private readonly headers?: Readonly<Record<string, string>>;
+  private readonly settings?: Readonly<Record<string, string>>;
+  private readonly queryId?: string;
   private readonly signal?: AbortSignal;
 
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -66,6 +82,8 @@ export class Batch {
     this.database = opts.database ?? submitter.defaultDatabase;
     this.timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : submitter.defaultTimeoutMs;
     this.headers = opts.headers;
+    this.settings = formatSettingsRecord(opts.settings);
+    this.queryId = opts.queryId !== undefined ? validateQueryId(opts.queryId) : undefined;
     this.signal = opts.signal;
     this.lastMeta = {
       endpoint: submitter.defaultEndpoint,
@@ -74,12 +92,31 @@ export class Batch {
     };
   }
 
-  /** Total number of rows confirmed inserted by the server so far. */
+  /**
+   * Returns the total number of rows confirmed inserted by the server so far.
+   *
+   * @returns Number of committed rows across flushed batches.
+   * @example
+   * ```ts
+   * await batch.flush();
+   * console.log(batch.rowsSent());
+   * ```
+   */
   rowsSent(): number {
     return this.sent;
   }
 
-  /** Appends a single row of positional values to the streaming batch. */
+  /**
+   * Appends a single row of positional values to the streaming batch,
+   * auto-flushing if `batchSize` is reached.
+   *
+   * @param values - One or more column values in table/column order.
+   * @returns Promise resolving once the row is written (and flushed if `batchSize` triggered).
+   * @example
+   * ```ts
+   * await batch.append(1, "signup", Decimal.parse("0.00"));
+   * ```
+   */
   async append(...values: unknown[]): Promise<void> {
     if (this.closed || this.aborted) {
       throw createClosedError("Batch");
@@ -109,7 +146,14 @@ export class Batch {
 
   /**
    * Appends an object row, matching explicit column names from the batch target
-   * or BatchOptions.columns if present, or Object.values(row) otherwise.
+   * or `BatchOptions.columns` if present, or `Object.values(row)` otherwise.
+   *
+   * @param row - Column-keyed row object.
+   * @returns Promise resolving once the row is written.
+   * @example
+   * ```ts
+   * await batch.appendObject({ id: 1, kind: "signup" });
+   * ```
    */
   async appendObject(row: Record<string, unknown>): Promise<void> {
     if (!row || typeof row !== "object") {
@@ -130,7 +174,17 @@ export class Batch {
     }
   }
 
-  /** Finishes the current in-flight INSERT request and waits for server acknowledgment. */
+  /**
+   * Finishes the current in-flight INSERT HTTP request and waits for server
+   * acknowledgment while keeping the batch open for subsequent rows.
+   *
+   * @returns Promise resolving once the current chunk is acknowledged.
+   * @example
+   * ```ts
+   * await batch.append(1, "signup");
+   * await batch.flush();
+   * ```
+   */
   async flush(): Promise<void> {
     if (this.closed || this.aborted) {
       throw createClosedError("Batch");
@@ -141,7 +195,17 @@ export class Batch {
     await this.flushInternal();
   }
 
-  /** Flushes remaining buffered rows, waits for commit, closes the batch, and returns InsertResult. */
+  /**
+   * Flushes any remaining buffered rows, waits for server acknowledgment,
+   * closes the batch, and returns an {@link InsertResult}.
+   *
+   * @returns Promise resolving to {@link InsertResult} with total `rowsSent` and `batches`.
+   * @example
+   * ```ts
+   * const res = await batch.send();
+   * console.log(res.rowsSent, res.batches);
+   * ```
+   */
   async send(): Promise<InsertResult> {
     if (this.aborted) {
       throw createClosedError("Batch");
@@ -158,7 +222,22 @@ export class Batch {
     return this.buildResult();
   }
 
-  /** Cancels any in-flight streaming INSERT without committing pending rows. */
+  /**
+   * Cancels any in-flight streaming INSERT without committing pending rows.
+   * Safe to call multiple times or in `finally` / `await using`.
+   *
+   * @returns Promise resolving once the stream is aborted.
+   * @example
+   * ```ts
+   * try {
+   *   await batch.append(1, "signup");
+   *   await batch.send();
+   * } catch (err) {
+   *   await batch.abort();
+   *   throw err;
+   * }
+   * ```
+   */
   async abort(): Promise<void> {
     if (this.closed || this.aborted) return;
     this.aborted = true;
@@ -186,6 +265,7 @@ export class Batch {
         durationMs: this.totalDurationMs,
         httpStatus: this.lastMeta.httpStatus,
         inTransaction: this.lastMeta.inTransaction,
+        queryId: this.lastMeta.queryId,
       },
     });
   }
@@ -198,7 +278,9 @@ export class Batch {
     const req: InsertRequest = {
       database: this.database,
       query: this.query,
+      settings: this.settings,
       headers: this.headers,
+      queryId: this.queryId,
       body: stream.readable,
       timeoutMs: this.timeoutMs,
       signal: this.signal,
@@ -250,6 +332,7 @@ export class Batch {
         durationMs: resp.durationMs,
         httpStatus: resp.statusCode,
         inTransaction: resp.inTransaction,
+        queryId: resp.queryId,
       };
     }
   }

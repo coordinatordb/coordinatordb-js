@@ -6,12 +6,15 @@ import * as https from "node:https";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import { describe, it } from "node:test";
 import {
   Client,
   ConnectionError,
   CoordinatorError,
+  DEFAULT_FAILOVER_COOLDOWN_MS,
   Decimal,
+  EndpointHealthTracker,
   ErrorCode,
   ExecResult,
   ExportResult,
@@ -29,6 +32,7 @@ import {
   isErrorCode,
   normalizeOptions,
   parseDSN,
+  parseRetryAfterMs,
   type AfterResponseEvent,
   type BeforeRequestEvent,
   type ErrorEvent,
@@ -115,6 +119,7 @@ describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
         "ping",
         "version",
         "query",
+        "queryAs",
         "exec",
         "insert",
         "batch",
@@ -128,6 +133,10 @@ describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
         "withTimeout",
         "withHeaders",
         "withHeader",
+        "withSetting",
+        "withSettings",
+        "withCompression",
+        "withQueryId",
         "withHook",
         "withRawStrings",
         "close",
@@ -157,6 +166,7 @@ describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
         assert.equal(sess.isClosed, false);
         for (const method of [
           "query",
+          "queryAs",
           "exec",
           "insert",
           "batch",
@@ -192,6 +202,7 @@ describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
           }
           for (const method of [
             "query",
+            "queryAs",
             "exec",
             "insert",
             "batch",
@@ -1186,6 +1197,725 @@ describe("Client v2 Variant 3 Unit Tests (Node + Web Fetch Transports)", () => {
         } finally {
           await client.close();
         }
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("validates and emits per-query SETTINGS on GET, POST, and streaming INSERT, never on session_close=1", async () => {
+    const seenRequests: Array<{ method: string; params: Record<string, string> }> = [];
+    const srv = await startMockServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const params: Record<string, string> = {};
+      for (const [k, v] of u.searchParams.entries()) {
+        params[k] = v;
+      }
+      seenRequests.push({ method: req.method ?? "", params });
+      await readBody(req);
+
+      if (u.searchParams.get("session_close") === "1") {
+        // CoordinatorDB rejects session_close=1 combined with settings!
+        for (const k of u.searchParams.keys()) {
+          if (k !== "session_id" && k !== "session_close") {
+            res.statusCode = 400;
+            res.end("CoordinatorDB::Exception [code=1012 name=INVALID_ARGUMENT]: unexpected param on session_close");
+            return;
+          }
+        }
+        res.end();
+        return;
+      }
+      if (u.searchParams.has("session_id")) {
+        res.setHeader("X-CoordinatorDB-In-Transaction", "0");
+      }
+      if (u.searchParams.get("query")?.toUpperCase().startsWith("INSERT")) {
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("n\nUInt8\n1\n");
+    });
+
+    try {
+      for (const connectFn of [connect, web.connect]) {
+        seenRequests.length = 0;
+        const root = connectFn({ addr: srv.url });
+        try {
+          // Reserved and empty setting names rejected with INVALID_CONFIG
+          for (const bad of [
+            "",
+            "   ",
+            "query",
+            "database",
+            "session_id",
+            "session_timeout",
+            "session_check",
+            "session_close",
+            "param_x",
+            "PARAM_foo",
+          ]) {
+            assert.throws(
+              () => root.withSetting(bad, 1),
+              (err: unknown) => isClientError(err, "INVALID_CONFIG"),
+              `expected INVALID_CONFIG for setting ${JSON.stringify(bad)}`
+            );
+          }
+          assert.throws(
+            () => root.withSetting("max_threads", Number.NaN),
+            (err: unknown) => isClientError(err, "INVALID_CONFIG")
+          );
+
+          const scoped = root
+            .withSetting("max_threads", 4)
+            .withSettings({
+              async_insert: true,
+              wait_for_async_insert: false,
+              max_memory_ratio: 0.75,
+              custom_label: "a b",
+            });
+          assert.equal(scoped.transport, root.transport);
+          assert.deepEqual(root.config.settings, {});
+
+          // 1. GET query with per-request override winning over client-scoped setting
+          await (
+            await scoped.withReadOnly().query("SELECT 1", undefined, {
+              settings: { max_threads: 8, wait_for_async_insert: true },
+            })
+          ).scalar<number>();
+          assert.equal(seenRequests[0].method, "GET");
+          assert.equal(seenRequests[0].params.max_threads, "8");
+          assert.equal(seenRequests[0].params.async_insert, "1");
+          assert.equal(seenRequests[0].params.wait_for_async_insert, "1");
+          assert.equal(seenRequests[0].params.max_memory_ratio, "0.75");
+          assert.equal(seenRequests[0].params.custom_label, "a b");
+
+          // 2. POST exec inheriting client-scoped settings
+          await scoped.exec("SELECT 1");
+          assert.equal(seenRequests[1].method, "POST");
+          assert.equal(seenRequests[1].params.max_threads, "4");
+          assert.equal(seenRequests[1].params.wait_for_async_insert, "0");
+
+          // 3. Streaming INSERT / Batch with per-request settings override
+          await scoped.insert("events", [[1, "a"]], {
+            columns: ["id", "kind"],
+            settings: { wait_for_async_insert: true },
+          });
+          assert.equal(seenRequests[2].method, "POST");
+          assert.equal(seenRequests[2].params.async_insert, "1");
+          assert.equal(seenRequests[2].params.wait_for_async_insert, "1");
+
+          const b = scoped.batch("events", {
+            columns: ["id"],
+            settings: { max_threads: 2 },
+          });
+          await b.append(1);
+          await b.send();
+          assert.equal(seenRequests[3].params.max_threads, "2");
+          assert.equal(seenRequests[3].params.async_insert, "1");
+
+          // 4. Session inherits client settings on statements, NEVER emits settings on session_close=1
+          await scoped.session(async (s) => {
+            await s.exec("SELECT 1");
+          });
+          const sessExec = seenRequests[4];
+          const sessClose = seenRequests[5];
+          assert.equal(sessExec.params.max_threads, "4");
+          assert.equal(sessClose.params.session_close, "1");
+          assert.equal(sessClose.params.max_threads, undefined);
+          assert.equal(sessClose.params.async_insert, undefined);
+        } finally {
+          await root.close();
+        }
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("supports optional gzip response compression on Node (node:zlib) and Web Fetch (DecompressionStream + native fetch)", async () => {
+    let lastAcceptEncoding = "";
+    let gzipMode: "gzip" | "plain" | "gzip-error" = "gzip";
+    const bigTSV =
+      "id\ttext\nUInt64\tString\n" +
+      Array.from({ length: 200 }, (_, i) => `${i + 1}\trow_${i + 1}_payload_abcdef`).join("\n") +
+      "\n";
+    const bigJsonLines =
+      Array.from({ length: 50 }, (_, i) => JSON.stringify({ id: i + 1, msg: "hello gzip" })).join(
+        "\n"
+      ) + "\n";
+
+    const srv = await startMockServer(async (req, res) => {
+      lastAcceptEncoding = String(req.headers["accept-encoding"] ?? "");
+      const body = await readBody(req);
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const sql = u.searchParams.get("query") ?? body;
+
+      if (gzipMode === "gzip-error") {
+        const gzErr = zlib.gzipSync(
+          Buffer.from("CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: missing tbl")
+        );
+        res.writeHead(400, { "Content-Encoding": "gzip", "Content-Type": "text/plain" });
+        res.end(gzErr);
+        return;
+      }
+
+      const isExport = sql.includes("FORMAT json_lines");
+      const payload = isExport ? bigJsonLines : bigTSV;
+      const contentType = isExport
+        ? "application/x-ndjson; charset=UTF-8"
+        : "text/tab-separated-values; charset=UTF-8; header=present";
+
+      if (gzipMode === "gzip") {
+        const gz = zlib.gzipSync(Buffer.from(payload, "utf8"));
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Content-Encoding": "gzip",
+          "Transfer-Encoding": "chunked",
+        });
+        // Stream across multiple chunks (including a 1-byte first chunk!) to test O(1) streaming
+        res.write(gz.subarray(0, 1));
+        res.write(gz.subarray(1, 17));
+        res.end(gz.subarray(17));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": contentType });
+      res.end(payload);
+    });
+
+    try {
+      for (const connectFn of [connect, web.connect]) {
+        const base = connectFn({ addr: srv.url });
+        const gzClient = base.withCompression(true);
+        assert.equal(base.config.compression, false);
+        assert.equal(gzClient.config.compression, true);
+        assert.equal(gzClient.transport, base.transport);
+
+        try {
+          // 1. Compressed query response
+          gzipMode = "gzip";
+          const rows = await (
+            await gzClient.withReadOnly().query<{ id: bigint; text: string }>("SELECT id, text")
+          ).all();
+          assert.ok(lastAcceptEncoding.includes("gzip"));
+          assert.equal(rows.length, 200);
+          assert.equal(rows[0].id, 1n);
+          assert.equal(rows[199].text, "row_200_payload_abcdef");
+
+          // 2. Compressed export response
+          const exp = await gzClient.export("SELECT * FROM t", Format.JSONLines);
+          const expText = new TextDecoder().decode(await exp.bytes());
+          assert.equal(expText, bigJsonLines);
+
+          // 3. Uncompressed server response when compression is enabled never breaks
+          gzipMode = "plain";
+          const plainRows = await (
+            await gzClient.query<{ id: bigint; text: string }>("SELECT id, text")
+          ).all();
+          assert.equal(plainRows.length, 200);
+          assert.equal(plainRows[0].text, "row_1_payload_abcdef");
+
+          // 4. Gzipped error response decodes into typed SqlError
+          gzipMode = "gzip-error";
+          await assert.rejects(
+            () => gzClient.query("SELECT * FROM missing"),
+            (err: unknown) => err instanceof SqlError && isErrorCode(err, ErrorCode.UnknownTable)
+          );
+        } finally {
+          await base.close();
+        }
+      }
+
+      // 5. Explicit DecompressionStream("gzip") path in FetchTransport with custom fetch returning raw gzip bytes
+      const gzBytes = new Uint8Array(zlib.gzipSync(Buffer.from(bigTSV, "utf8")));
+      let seenFetchAcceptEncoding = "";
+      const rawGzipFetchClient = web.connect({
+        addr: "http://mock.local:24702",
+        compression: true,
+        fetch: async (_input, init) => {
+          const hdrs = init?.headers as Record<string, string>;
+          seenFetchAcceptEncoding = hdrs["Accept-Encoding"] ?? "";
+          const stream = new ReadableStream<Uint8Array>({
+            start(c) {
+              // Split across the 2-byte gzip magic header (0x1f | 0x8b...) to test peek logic!
+              c.enqueue(gzBytes.subarray(0, 1));
+              c.enqueue(gzBytes.subarray(1, 10));
+              c.enqueue(gzBytes.subarray(10));
+              c.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/tab-separated-values; charset=UTF-8; header=present",
+              "Content-Encoding": "gzip",
+            },
+          });
+        },
+      });
+      try {
+        const rows = await (
+          await rawGzipFetchClient.query<{ id: bigint; text: string }>("SELECT id, text")
+        ).all();
+        assert.equal(seenFetchAcceptEncoding, "gzip");
+        assert.equal(rows.length, 200);
+        assert.equal(rows[199].id, 200n);
+      } finally {
+        await rawGzipFetchClient.close();
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("sends X-CoordinatorDB-Query-Id, exposes ResponseMeta.queryId and hook queryId, and validates invalid IDs", async () => {
+    let lastReqQueryId = "";
+    let echoHeader: string | undefined;
+    const srv = await startMockServer(async (req, res) => {
+      lastReqQueryId = String(req.headers["x-coordinatordb-query-id"] ?? "");
+      await readBody(req);
+      if (echoHeader !== undefined) {
+        res.setHeader("X-CoordinatorDB-Query-Id", echoHeader);
+      }
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.searchParams.get("query")?.includes("FAIL")) {
+        res.statusCode = 400;
+        res.end("CoordinatorDB::Exception [code=1001 name=SYNTAX_ERROR]: bad");
+        return;
+      }
+      if (u.searchParams.get("query")?.toUpperCase().startsWith("INSERT")) {
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("x\nUInt8\n9\n");
+    });
+
+    try {
+      for (const connectFn of [connect, web.connect]) {
+        const beforeIds: Array<string | undefined> = [];
+        const afterIds: Array<string | undefined> = [];
+        const errorIds: Array<string | undefined> = [];
+
+        const root = connectFn({
+          addr: srv.url,
+          hooks: {
+            onBeforeRequest: (ev) => {
+              beforeIds.push(ev.queryId);
+            },
+            onAfterResponse: (ev) => {
+              afterIds.push(ev.queryId);
+            },
+            onError: (ev) => {
+              errorIds.push(ev.queryId);
+            },
+          },
+        });
+        try {
+          // Invalid queryIds rejected with INVALID_CONFIG
+          for (const bad of ["", "   ", "a\rb", "a\nb", "a\0b"]) {
+            assert.throws(
+              () => root.withQueryId(bad),
+              (err: unknown) => isClientError(err, "INVALID_CONFIG")
+            );
+          }
+
+          const scoped = root.withQueryId("client-qid-1");
+          assert.equal(root.config.queryId, undefined);
+          assert.equal(scoped.config.queryId, "client-qid-1");
+
+          // 1. Server does not echo header -> ResponseMeta.queryId falls back to sent queryId
+          echoHeader = undefined;
+          const qRes = await scoped.query("SELECT 9");
+          assert.equal(lastReqQueryId, "client-qid-1");
+          assert.equal(qRes.meta().queryId, "client-qid-1");
+          assert.equal(await qRes.scalar<number>(), 9);
+          assert.equal(beforeIds.at(-1), "client-qid-1");
+          assert.equal(afterIds.at(-1), "client-qid-1");
+
+          // 2. Per-request queryId overrides client-scoped queryId, and server echo wins on ResponseMeta
+          echoHeader = "server-echoed-qid-2";
+          const execRes = await scoped.exec("SELECT 9", undefined, { queryId: "req-qid-2" });
+          assert.equal(lastReqQueryId, "req-qid-2");
+          assert.equal(execRes.meta().queryId, "server-echoed-qid-2");
+          assert.equal(execRes.queryId, "server-echoed-qid-2");
+          assert.equal(beforeIds.at(-1), "req-qid-2");
+          assert.equal(afterIds.at(-1), "server-echoed-qid-2");
+
+          // 3. Insert & Export carry queryId
+          echoHeader = undefined;
+          const insRes = await scoped.insert("events", [[1]], {
+            columns: ["id"],
+            queryId: "ins-qid-3",
+          });
+          assert.equal(lastReqQueryId, "ins-qid-3");
+          assert.equal(insRes.meta().queryId, "ins-qid-3");
+
+          const expRes = await scoped.export("SELECT 9", Format.JSONLines, undefined, {
+            queryId: "exp-qid-4",
+          });
+          assert.equal(lastReqQueryId, "exp-qid-4");
+          assert.equal(expRes.meta().queryId, "exp-qid-4");
+          await expRes.close();
+
+          // 4. Error hook receives queryId
+          await assert.rejects(
+            () => scoped.query("SELECT FAIL", undefined, { readOnly: true, queryId: "err-qid-5" }),
+            (err: unknown) => err instanceof SqlError
+          );
+          assert.equal(errorIds.at(-1), "err-qid-5");
+        } finally {
+          await root.close();
+        }
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("parses Retry-After (delta-seconds + HTTP-date) and honors it in RetryTransport with AbortSignal & timeout bounds", async () => {
+    // Unit tests for RFC 9110 HTTP-date & delta-seconds parsing
+    const baseNow = Date.parse("Wed, 21 Oct 2026 07:27:55 GMT");
+    assert.equal(parseRetryAfterMs("Wed, 21 Oct 2026 07:28:00 GMT", baseNow), 5000);
+    assert.equal(parseRetryAfterMs("Wed, 21 Oct 2026 07:27:50 GMT", baseNow), 0); // past -> clamped 0
+    assert.equal(parseRetryAfterMs("Wednesday, 21-Oct-26 07:28:00 GMT", baseNow), 5000);
+    assert.equal(parseRetryAfterMs("Wed Oct 21 07:28:00 2026", baseNow), 5000);
+    assert.equal(parseRetryAfterMs("1.5", baseNow), undefined);
+    assert.equal(parseRetryAfterMs("-5", baseNow), undefined);
+    assert.equal(parseRetryAfterMs("not-a-date", baseNow), undefined);
+
+    // Loopback HTTP test: 503 with Retry-After header -> parsed onto CoordinatorError & honored by RetryTransport
+    let attempts = 0;
+    let retryAfterHeader = "1";
+    const srv = await startMockServer((_req, res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.statusCode = 503;
+        res.setHeader("Retry-After", retryAfterHeader);
+        res.end("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: overloaded");
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("ok\nUInt8\n1\n");
+    });
+
+    try {
+      // 1. Without retry transport, error exposes retryAfterMs directly (both Node & Fetch)
+      for (const connectFn of [connect, web.connect]) {
+        attempts = 0;
+        retryAfterHeader = "7";
+        const noRetry = connectFn({ addr: srv.url });
+        try {
+          await assert.rejects(
+            () => noRetry.query("SELECT 1", undefined, { readOnly: true }),
+            (err: unknown) =>
+              err instanceof RateLimitError && err.retryAfterMs === 7000
+          );
+        } finally {
+          await noRetry.close();
+        }
+      }
+
+      // 2. With RetryTransport, Retry-After (HTTP-date ~60ms ahead) is honored and bounded by maxBackoffMs
+      attempts = 0;
+      retryAfterHeader = "10"; // 10_000ms, capped to maxBackoffMs=80ms
+      const retryClient = connect({
+        addr: srv.url,
+        retry: { maxRetries: 2, initialBackoffMs: 5, maxBackoffMs: 80 },
+      });
+      try {
+        const t0 = Date.now();
+        const val = await (
+          await retryClient.query("SELECT 1", undefined, { readOnly: true })
+        ).scalar<number>();
+        const elapsed = Date.now() - t0;
+        assert.equal(val, 1);
+        assert.equal(attempts, 2);
+        assert.ok(elapsed >= 50, `expected Retry-After wait bounded to ~80ms, got ${elapsed}ms`);
+
+        // 3. AbortSignal cancels Retry-After sleep immediately
+        attempts = 0;
+        retryAfterHeader = "60";
+        const longRetryClient = connect({
+          addr: srv.url,
+          retry: { maxRetries: 2, initialBackoffMs: 5, maxBackoffMs: 10_000 },
+        });
+        try {
+          const ac = new AbortController();
+          setTimeout(() => ac.abort(new DOMException("Cancelled", "AbortError")), 30);
+          const tAbort = Date.now();
+          await assert.rejects(
+            () =>
+              longRetryClient.query("SELECT 1", undefined, {
+                readOnly: true,
+                signal: ac.signal,
+              })
+          );
+          assert.ok(Date.now() - tAbort < 1000, "AbortSignal must cancel Retry-After sleep immediately");
+
+          // 4. Caller timeoutMs shorter than Retry-After fails immediately without sleeping past timeout
+          attempts = 0;
+          const tTimeout = Date.now();
+          await assert.rejects(
+            () =>
+              longRetryClient.query("SELECT 1", undefined, {
+                readOnly: true,
+                timeoutMs: 150,
+              }),
+            (err: unknown) => err instanceof RateLimitError && err.retryAfterMs === 60_000
+          );
+          assert.ok(
+            Date.now() - tTimeout < 1000,
+            "RetryTransport must not sleep past caller timeoutMs"
+          );
+        } finally {
+          await longRetryClient.close();
+        }
+      } finally {
+        await retryClient.close();
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("tracks endpoint health cooldowns, skips dead nodes, and performs half-open soonest-expiring recovery", async () => {
+    // 1. Default failoverCooldownMs: 5000 for multi-host, 0 for single-host
+    assert.equal(
+      normalizeOptions({ addrs: ["127.0.0.1:24702", "127.0.0.1:24703"] }).failoverCooldownMs,
+      DEFAULT_FAILOVER_COOLDOWN_MS
+    );
+    assert.equal(normalizeOptions({ addr: "127.0.0.1:24702" }).failoverCooldownMs, 0);
+    assert.equal(
+      normalizeOptions({
+        addrs: ["127.0.0.1:24702", "127.0.0.1:24703"],
+        failoverCooldownMs: 0,
+      }).failoverCooldownMs,
+      0
+    );
+
+    // 2. Unit test EndpointHealthTracker with deterministic clock
+    let now = 1000;
+    const tracker = new EndpointHealthTracker(3, 5000, () => now);
+    assert.deepEqual(tracker.selectCandidates(0), [0, 1, 2]);
+
+    // Mark 0 unhealthy with Retry-After: 8000 (> default 5000)
+    tracker.markUnhealthy(0, 8000);
+    assert.equal(tracker.isHealthy(0), false);
+    assert.equal(tracker.getState(0).consecutiveFailures, 1);
+    assert.equal(tracker.getState(0).unhealthyUntil, 9000);
+    // Endpoint 0 is skipped while 1 and 2 are healthy
+    assert.deepEqual(tracker.selectCandidates(0), [1, 2]);
+
+    // Mark 1 unhealthy (default 5000 -> until 6000) and 2 unhealthy (Retry-After 7000 -> until 8000)
+    tracker.markUnhealthy(1);
+    tracker.markUnhealthy(2, 7000);
+    // Half-open fallback: all endpoints are in cooldown -> sorted by soonest-expiring: 1 (6000), 2 (8000), 0 (9000)
+    assert.deepEqual(tracker.selectCandidates(0), [1, 2, 0]);
+
+    // Success on endpoint 1 clears its cooldown and consecutiveFailures immediately
+    tracker.markHealthy(1);
+    assert.equal(tracker.isHealthy(1), true);
+    assert.equal(tracker.getState(1).consecutiveFailures, 0);
+    assert.deepEqual(tracker.selectCandidates(0), [1]);
+
+    // Advance clock past endpoint 2's cooldown (8000)
+    now = 8500;
+    assert.deepEqual(tracker.selectCandidates(0), [1, 2]);
+
+    // 3. Loopback HTTP test on BOTH Node & Web Fetch:
+    //    - node0 fails (503 with Retry-After: 10), node1 fails (503 with Retry-After: 1),
+    //      then node1 recovers -> half-open probe hits soonest-expiring node1 FIRST!
+    let node0Hits = 0;
+    let node0Healthy = false;
+    const node0 = await startMockServer((_req, res) => {
+      node0Hits++;
+      if (!node0Healthy) {
+        res.statusCode = 503;
+        res.setHeader("Retry-After", "10");
+        res.end("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: node0 busy");
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("node\nUInt8\n0\n");
+    });
+
+    let node1Hits = 0;
+    let node1Healthy = true;
+    const node1 = await startMockServer((_req, res) => {
+      node1Hits++;
+      if (!node1Healthy) {
+        res.statusCode = 503;
+        res.setHeader("Retry-After", "1");
+        res.end("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: node1 busy");
+        return;
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("node\nUInt8\n1\n");
+    });
+
+    try {
+      for (const connectFn of [connect, web.connect]) {
+        node0Hits = 0;
+        node1Hits = 0;
+        node0Healthy = false;
+        node1Healthy = true;
+
+        const client = connectFn({
+          addrs: [node0.url, node1.url],
+          failoverCooldownMs: 500,
+        });
+        try {
+          // Request 1: node0 fails (cooldown 10s via Retry-After), fails over to node1 -> succeeds
+          const n1 = await (
+            await client.query("SELECT 1", undefined, { readOnly: true })
+          ).scalar<number>();
+          assert.equal(n1, 1);
+          assert.equal(node0Hits, 1);
+          assert.equal(node1Hits, 1);
+
+          // Requests 2..4: node0 is cooled down, node1 handles all with zero wasted hits to node0
+          for (let i = 0; i < 3; i++) {
+            assert.equal(
+              await (await client.query("SELECT 1", undefined, { readOnly: true })).scalar<number>(),
+              1
+            );
+          }
+          assert.equal(node0Hits, 1);
+          assert.equal(node1Hits, 4);
+
+          // Now node1 ALSO fails (cooldown 1s via Retry-After < node0's 10s)
+          node1Healthy = false;
+          await assert.rejects(
+            () => client.query("SELECT 1", undefined, { readOnly: true }),
+            (err: unknown) => err instanceof RateLimitError
+          );
+          // node0 was STILL skipped while node1 was the only healthy candidate!
+          assert.equal(node0Hits, 1);
+          assert.equal(node1Hits, 5);
+
+          // Now BOTH are in cooldown; node1 recovers (and its cooldown expires soonest: 1s vs 10s)
+          node1Healthy = true;
+          const recovered = await (
+            await client.query("SELECT 1", undefined, { readOnly: true })
+          ).scalar<number>();
+          assert.equal(recovered, 1);
+          assert.equal(node0Hits, 1); // half-open probe hit soonest-expiring node1 first!
+          assert.equal(node1Hits, 6);
+        } finally {
+          await client.close();
+        }
+      }
+    } finally {
+      await node0.close();
+      await node1.close();
+    }
+  });
+
+  it("supports O(1) streaming QueryResult.map(), QueryResult.as(), and Executor.queryAs() across Client, Session, and Tx", async () => {
+    class EventDto {
+      readonly id: bigint;
+      readonly kind: string;
+      readonly label: string;
+      constructor(row: { id: bigint; kind: string }) {
+        this.id = row.id;
+        this.kind = row.kind;
+        this.label = `${row.kind}#${row.id}`;
+      }
+    }
+
+    class SubEventDto extends EventDto {}
+
+    class PlainEvent {
+      id!: bigint;
+      kind!: string;
+    }
+
+    const srv = await startMockServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const body = await readBody(req);
+      if (u.searchParams.get("session_close") === "1") {
+        res.end();
+        return;
+      }
+      if (u.searchParams.has("session_id")) {
+        const up = body.trim().toUpperCase();
+        res.setHeader(
+          "X-CoordinatorDB-In-Transaction",
+          up.startsWith("COMMIT") || up.startsWith("ROLLBACK") ? "0" : "1"
+        );
+        if (up.startsWith("BEGIN") || up.startsWith("COMMIT") || up.startsWith("ROLLBACK")) {
+          res.end();
+          return;
+        }
+      }
+      res.setHeader("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present");
+      res.end("id\tkind\nUInt64\tString\n1\tclick\n2\tpurchase\n3\trefund\n");
+    });
+
+    try {
+      const client = connect({ addr: srv.url });
+      try {
+        // 1. QueryResult.as(ESClass) with for-await streaming & meta preserved
+        const r1 = (await client.query("SELECT id, kind")).as(EventDto);
+        const streamed: EventDto[] = [];
+        for await (const dto of r1) {
+          assert.ok(dto instanceof EventDto);
+          streamed.push(dto);
+        }
+        assert.deepEqual(
+          streamed.map((d) => d.label),
+          ["click#1", "purchase#2", "refund#3"]
+        );
+
+        // 2. Chained QueryResult.as(Class).map(fn)
+        const r2 = (await client.query("SELECT id, kind"))
+          .as(SubEventDto)
+          .map((d) => {
+            assert.ok(d instanceof SubEventDto);
+            return d.label.toUpperCase();
+          });
+        assert.deepEqual(await r2.all(), ["CLICK#1", "PURCHASE#2", "REFUND#3"]);
+
+        // 3. Bare ES class without explicit constructor
+        const plain = await (await client.queryAs(PlainEvent, "SELECT id, kind")).first();
+        assert.ok(plain instanceof PlainEvent);
+        assert.equal(plain.id, 1n);
+        assert.equal(plain.kind, "click");
+
+        // 4. Mapper function via queryAs()
+        const mapped = await (
+          await client.queryAs((row) => `${row.kind}:${row.id}`, "SELECT id, kind")
+        ).all();
+        assert.deepEqual(mapped, ["click:1", "purchase:2", "refund:3"]);
+
+        // 5. Works identically through unified Executor (Session + Tx), and early close releases Session lock
+        const runViaExecutor = async (ex: Executor): Promise<EventDto> => {
+          const res = await ex.queryAs(EventDto, "SELECT id, kind");
+          const first = await res.first();
+          assert.ok(first instanceof EventDto);
+          return first;
+        };
+        assert.equal((await runViaExecutor(client)).label, "click#1");
+
+        await client.session(async (s) => {
+          assert.equal((await runViaExecutor(s)).label, "click#1");
+          // Immediately execute follow-up statement (verifying first() closed shared cursor & released activeStream)
+          assert.equal((await runViaExecutor(s)).label, "click#1");
+        });
+
+        await client.transaction(async (tx) => {
+          assert.equal((await runViaExecutor(tx)).label, "click#1");
+        });
+
+        // 6. Invalid hydrator rejected with INVALID_CONFIG
+        await assert.rejects(
+          () => client.queryAs("not-a-fn" as unknown as typeof EventDto, "SELECT id, kind"),
+          (err: unknown) => isClientError(err, "INVALID_CONFIG")
+        );
+      } finally {
+        await client.close();
       }
     } finally {
       await srv.close();

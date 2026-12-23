@@ -109,8 +109,17 @@ export const nodeFileSystem: FileSystemAdapter = {
 };
 
 /**
- * Node.js streaming ExportResult extending ExportResult with O(1)-memory saveTo(filePath).
- * Omitted from the Web/Edge `/web` entrypoint.
+ * Node.js streaming {@link ExportResult} extending `ExportResult` with
+ * O(1)-memory {@link NodeExportResult.saveTo}. Omitted from the Web/Edge `/web`
+ * entrypoint.
+ *
+ * @example
+ * ```ts
+ * import { Format } from "@coordinatordb/client";
+ *
+ * const exported = await db.export("SELECT * FROM events ORDER BY id", Format.Parquet);
+ * await exported.saveTo("/tmp/events.parquet");
+ * ```
  */
 export class NodeExportResult extends ExportResult {
   private readonly fsAdapter: FileSystemAdapter;
@@ -120,7 +129,17 @@ export class NodeExportResult extends ExportResult {
     this.fsAdapter = fsAdapter;
   }
 
-  /** Streams the exported payload directly to a local file path in O(1) memory. */
+  /**
+   * Streams the exported payload directly to a local file path in O(1) memory.
+   *
+   * @param filePath - Destination filesystem path to write.
+   * @returns Resolves once the file stream finishes flushing and closes.
+   * @example
+   * ```ts
+   * const exp = await db.export("SELECT * FROM events", Format.CSVWithNames);
+   * await exp.saveTo("/tmp/events.csv");
+   * ```
+   */
   async saveTo(filePath: string): Promise<void> {
     if (!filePath || !filePath.trim()) {
       throw createInvalidConfigError("filePath cannot be empty");
