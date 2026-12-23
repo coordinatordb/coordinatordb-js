@@ -18,18 +18,6 @@
 
 The JavaScript and TypeScript client (`@coordinatordb/client`) for CoordinatorDB. It has no runtime dependencies, ships dual ESM and CommonJS builds with TypeScript declarations, and connects over CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api).
 
-## Features
-
-- **Zero runtime dependencies**: dual ESM and CommonJS output, full `.d.ts` declaration maps, and a browser/edge entrypoint (`@coordinatordb/client/web`) with no `node:*` imports.
-- **Node.js and Web transports**: `@coordinatordb/client` uses `node:http`/`node:https` (keep-alive pooling, custom PEM CA, mTLS); `@coordinatordb/client/web` uses Fetch and Web Streams for browsers, Cloudflare Workers, Bun, and Deno.
-- **O(1)-memory streaming**: lazy byte-accurate TSV row streaming (`for await (const row of rows)`), streaming `prepareBatch` over Web `TransformStream` (`Format.SQLValues` default + `Format.TSV`) to avoid `TOO_MANY_PARTS`, and `exportStream` / `exportBytes` / `insertStream` across all 22 formats.
-- **Stateful HTTP sessions and MVCC transactions**: `newSession`, `beginTx`, and `tx` with `REPEATABLE READ` Snapshot Isolation, read-your-own-writes, savepoints, `BEGIN READ ONLY`, automatic `maxRetries` on `TRANSACTION_CONFLICT`, `USE <db>`, temporary tables, `PREPARE`/`EXECUTE`, active stream guards (`SESSION_BUSY`), and `await using` (`Symbol.asyncDispose`).
-- **Exact type handling**: fixed-point `Decimal` (including `Decimal(38, 10)`), `bigint` for 64/128/256-bit integers, `UUID`, `CoordinatorDate`, timezone-aware `Date`, `Array(T)`, `Map(K, V)`, `Tuple(...)`, `Nested(...)`, `QBit`, `JSON`, `NaN`/`±Infinity`, and lossless binary `Uint8Array` via `rawStrings: true`.
-- **Cluster failover**: comma-separated DSN hosts (`coordinatordb://node1:24702,node2:24702/db`) or `addrs` with pre-connect vs post-connect write safety and sticky session pinning.
-- **Pluggable transport and shared contract**: wrap `createNodeTransport` or `createFetchTransport` via `wrapTransport` for tracing, metrics, retries, or testing. The language-neutral specification lives in [`spec/CLIENT_CONTRACT.md`](spec/CLIENT_CONTRACT.md).
-
----
-
 ## Installation
 
 Requires Node.js 18+ or any runtime with Fetch and Web Streams:
